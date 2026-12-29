@@ -27,6 +27,15 @@ python -m unittest -v
 
 ---
 
+## Upcoming Features (Next Weeks)
+
+From [goals.md](research/crabb_product_goals_master_feature_list.md), the two easiest high-impact additions planned next:
+
+1. **Double-Tap Lock:** Release and tap `Right Alt` again within `260 ms` to latch into hands-free mode without cutting off audio.
+2. **Spoken Punctuation:** Native rule-engine support for spoken formatting commands (*"new line"*, *"period"*, *"comma"*, *"question mark"*) in `cleanup.rs`.
+
+---
+
 ## Roadmap
 
 We will bring Crabb to **Android** and **Linux** next!
