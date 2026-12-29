@@ -1,6 +1,7 @@
 # Build & intermediate artifacts
 native/target/
 src-tauri/target/
+dist/
 __pycache__/
 *.obj
 *.pdb
