@@ -1,0 +1,12 @@
+[package]
+name = "crabb"
+version = "0.1.0"
+edition = "2021"
+description = "100% native Windows local voice-to-text HUD prototype"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

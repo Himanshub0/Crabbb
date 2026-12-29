@@ -1,0 +1,13 @@
+# Build & intermediate artifacts
+native/target/
+src-tauri/target/
+__pycache__/
+*.obj
+*.pdb
+*.pyc
+
+# Large ONNX model weights (>100 MB GitHub limit; sync locally via try-crabb.bat)
+models/moonshine-v2-small/*.onnx
+
+# Nested legacy vendor repo
+vendor/whisper.cpp/

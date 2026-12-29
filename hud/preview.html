@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Crabb — Interactive Prototype</title>
+    <link rel="stylesheet" href="./hud.css" />
+    <style>
+      body {
+        pointer-events: auto;
+        user-select: none;
+        flex-direction: column;
+        justify-content: flex-end;
+        padding: 40px 24px;
+        gap: 28px;
+        background:
+          radial-gradient(circle at 22% 28%, rgba(255, 77, 0, 0.28), transparent 40%),
+          radial-gradient(circle at 78% 22%, rgba(99, 102, 241, 0.24), transparent 42%),
+          radial-gradient(circle at 52% 85%, rgba(16, 185, 129, 0.16), transparent 45%),
+          #09090b;
+        color: #f4f4f6;
+      }
+
+      .stage-hint {
+        position: fixed;
+        top: 28px;
+        left: 50%;
+        transform: translateX(-50%);
+        text-align: center;
+      }
+
+      .stage-hint h1 {
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: rgba(244, 244, 246, 0.9);
+        margin-bottom: 6px;
+      }
+
+      .stage-hint p {
+        font-size: 12px;
+        color: #8a8a96;
+      }
+
+      .hud-slot {
+        height: 52px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        justify-content: center;
+        padding: 10px 12px;
+        border-radius: 12px;
+        background: rgba(20, 20, 24, 0.65);
+        backdrop-filter: blur(14px);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+      }
+
+      button {
+        font-family: "JetBrains Mono", "Cascadia Mono", ui-monospace, monospace;
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: #e4e4e7;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        border-radius: 7px;
+        padding: 7px 12px;
+        cursor: pointer;
+        transition: background 120ms ease, border-color 120ms ease;
+      }
+
+      button:hover {
+        background: rgba(255, 255, 255, 0.12);
+        border-color: rgba(255, 255, 255, 0.22);
+      }
+
+      button.primary {
+        border-color: rgba(255, 77, 0, 0.55);
+        color: #ff8a5b;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="stage-hint">
+      <h1>Crabb · Blurry HUD Prototype</h1>
+      <p>Click a state below to preview the frosted-glass Tactile Command HUD</p>
+    </div>
+
+    <div class="hud-slot">
+      <div id="hud" class="hud state-listening visible" role="status" aria-live="polite">
+        <div class="hud-left">
+          <span id="status-dot" class="status-dot"></span>
+          <canvas id="led-matrix" width="56" height="22" aria-hidden="true"></canvas>
+        </div>
+
+        <div class="hud-center">
+          <span id="transcript" class="transcript">Making a free local Wispr Flow...</span>
+        </div>
+
+        <div class="hud-right">
+          <span id="badge" class="badge">REC 00:03</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button class="primary" onclick="demoListening()">Listening</button>
+      <button onclick="window.crabbHud.setState('transcribing', { text: 'Cleaning transcript...' })">Transcribing</button>
+      <button onclick="window.crabbHud.setState('done', { text: 'Pasted to active window', latency_ms: 142 })">Done</button>
+      <button onclick="window.crabbHud.setState('error', { reason: 'NO MIC INPUT' })">Error</button>
+      <button onclick="window.crabbHud.setState('idle')">Idle (Hide)</button>
+    </div>
+
+    <script src="./hud.js"></script>
+    <script>
+      let demoTimer = null;
+
+      function demoListening() {
+        clearInterval(demoTimer);
+        window.crabbHud.setState("listening", { text: "Making a free local Wispr Flow..." });
+        demoTimer = setInterval(() => {
+          window.crabbHud.setRms(0.25 + Math.random() * 0.72);
+        }, 90);
+      }
+
+      demoListening();
+    </script>
+  </body>
+</html>
