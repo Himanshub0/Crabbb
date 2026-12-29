@@ -12,3 +12,6 @@ models/moonshine-v2-small/*.onnx
 
 # Nested legacy vendor repo
 vendor/whisper.cpp/
+
+# Local research & planning docs (excluded from GitHub)
+research/
