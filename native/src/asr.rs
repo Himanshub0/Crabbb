@@ -2,26 +2,26 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cleanup::{CleanupOptions, RulePostProcessor};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, EffectiveRamTier};
 use crate::diag::{dump_utterance_diag, is_diag_enabled, set_diag_enabled, DiagUtteranceRecord};
 use crate::ort::{cstr_lit, find_model_asset, find_onnxruntime_dll_path, shared_ort_runtime, OrtRuntime, OrtSession, OrtValueGuard};
 use crate::pipeline::{
-    AbortFlags, AsrEngine, AudioEvent, PostProcessor, TranscriptEvent, UtteranceAudioStats,
+    AbortFlags, AsrEngine, AudioEvent, DictationMode, TranscriptEvent, UtteranceAudioStats,
 };
 use crate::vad::{find_silero_vad_onnx_path, MOONSHINE_CHUNK_SAMPLES};
 use crate::win32::{physical_core_count, PostMessageW, HWND};
 
 const DEFAULT_IDLE_UNLOAD_SECS: u64 = 30;
 const STREAM_BATCH_FEED_SAMPLES: usize = 2560; // 4 * 640 = 160 ms chunks for offline transcribe
-const STREAM_ENCODER_MIN_NEW_FRAMES: usize = 30; // 600 ms incremental encoder batches (~0.2x RTF)
+const STREAM_ENCODER_MIN_NEW_FRAMES: usize = 16; // 320 ms incremental encoder batches to shrink release flush tail
 
 #[derive(Clone, Debug)]
 pub struct StreamingConfig {
@@ -424,8 +424,7 @@ impl MoonshineState {
     }
 }
 
-pub fn find_moonshine_model_dir() -> Option<PathBuf> {
-    let dir = find_model_asset("moonshine-v2-small")?;
+fn is_valid_moonshine_dir(dir: &Path) -> bool {
     let required = [
         "frontend.onnx",
         "encoder_int8.onnx",
@@ -435,15 +434,48 @@ pub fn find_moonshine_model_dir() -> Option<PathBuf> {
         "streaming_config.json",
         "tokenizer.json",
     ];
-    if dir.is_dir() && required.iter().all(|f| dir.join(f).is_file()) {
+    dir.is_dir() && required.iter().all(|f| dir.join(f).is_file())
+}
+
+pub fn find_moonshine_model_dir() -> Option<PathBuf> {
+    let dir = find_model_asset("moonshine-v2-small")?;
+    if is_valid_moonshine_dir(&dir) {
         Some(dir)
     } else {
         None
     }
 }
 
-/// Hardcoded 5-graph incremental streaming Moonshine v2 Small (123M INT8 ONNX) backend.
+pub fn find_moonshine_model_dir_for(cfg: &AppConfig) -> Option<(String, PathBuf)> {
+    let order: [&str; 3] = if !cfg.model.eq_ignore_ascii_case("auto") {
+        let lower = cfg.model.to_ascii_lowercase();
+        if lower.contains("tiny") {
+            ["moonshine-v2-tiny", "moonshine-v2-small", "moonshine-v2-medium"]
+        } else if lower.contains("medium") {
+            ["moonshine-v2-medium", "moonshine-v2-small", "moonshine-v2-tiny"]
+        } else {
+            ["moonshine-v2-small", "moonshine-v2-medium", "moonshine-v2-tiny"]
+        }
+    } else {
+        match cfg.effective_ram_tier() {
+            EffectiveRamTier::Low => ["moonshine-v2-tiny", "moonshine-v2-small", "moonshine-v2-medium"],
+            EffectiveRamTier::Pro => ["moonshine-v2-small", "moonshine-v2-medium", "moonshine-v2-tiny"],
+        }
+    };
+
+    for folder in order {
+        if let Some(dir) = find_model_asset(folder) {
+            if is_valid_moonshine_dir(&dir) {
+                return Some((folder.to_string(), dir));
+            }
+        }
+    }
+    None
+}
+
+/// Hardcoded 5-graph incremental streaming Moonshine v2 (Tiny / Small INT8 ONNX) backend.
 pub struct MoonshineEngine {
+    model_name: String,
     rt: Arc<OrtRuntime>,
     frontend: OrtSession,
     encoder: OrtSession,
@@ -462,6 +494,17 @@ impl MoonshineEngine {
         let model_dir = find_moonshine_model_dir().ok_or_else(|| {
             "MOONSHINE v2 SMALL MISSING (models/moonshine-v2-small/)".to_string()
         })?;
+        Self::load_from_dir("moonshine-v2-small", &model_dir)
+    }
+
+    pub fn load_for_config(cfg: &AppConfig) -> Result<Self, String> {
+        let (name, dir) = find_moonshine_model_dir_for(cfg).ok_or_else(|| {
+            "MOONSHINE v2 MODEL MISSING (models/moonshine-v2-small/ or tiny/)".to_string()
+        })?;
+        Self::load_from_dir(&name, &dir)
+    }
+
+    pub fn load_from_dir(model_name: &str, model_dir: &Path) -> Result<Self, String> {
         let cfg_str = fs::read_to_string(model_dir.join("streaming_config.json"))
             .map_err(|e| format!("Failed reading streaming_config.json: {e}"))?;
         let config = parse_streaming_config(&cfg_str)?;
@@ -470,9 +513,9 @@ impl MoonshineEngine {
         let tokenizer = TokenizerTable::from_json_str(&tok_str, config.vocab_size)?;
 
         let rt = shared_ort_runtime()?;
-        // Cap intra-op threads to min(4, max(1, physical_cores - 1)), inter_op = 1, arenas disabled.
+        // Cap intra-op threads to min(4, physical_cores), inter_op = 1, arenas disabled.
         let phys = physical_core_count();
-        let intra = phys.saturating_sub(1).clamp(1, 4) as i32;
+        let intra = phys.clamp(1, 4) as i32;
 
         let frontend = rt.create_session(&model_dir.join("frontend.onnx"), intra)?;
         let encoder = rt.create_session(&model_dir.join("encoder_int8.onnx"), intra)?;
@@ -482,6 +525,7 @@ impl MoonshineEngine {
 
         let state = MoonshineState::new(&config);
         Ok(Self {
+            model_name: format!("{model_name}-int8"),
             rt,
             frontend,
             encoder,
@@ -757,7 +801,7 @@ impl MoonshineEngine {
 
 impl AsrEngine for MoonshineEngine {
     fn name(&self) -> &str {
-        "moonshine-v2-small-int8"
+        &self.model_name
     }
 
     fn reset(&mut self) {
@@ -829,6 +873,9 @@ impl AsrEngine for MoonshineEngine {
                 return Err("ABORTED".to_string());
             }
             tokens.push(next_tok);
+            if trim_repetition_loop(&mut tokens) {
+                break;
+            }
             next_tok = self.decoder_step(next_tok)?;
         }
 
@@ -896,6 +943,7 @@ pub struct AsrWorker {
     abort_flags: Arc<AbortFlags>,
     active_utterance_id: Arc<AtomicU64>,
     finalizing_utterance_id: Arc<AtomicU64>,
+    utterance_mode: Arc<AtomicU8>,
     asr_busy: Arc<AtomicBool>,
     model_loaded: Arc<AtomicBool>,
     idle_unload_secs: Arc<AtomicU64>,
@@ -932,6 +980,7 @@ impl AsrWorker {
         let abort_flags = Arc::new(AbortFlags::new());
         let active_utterance_id = Arc::new(AtomicU64::new(0));
         let finalizing_utterance_id = Arc::new(AtomicU64::new(0));
+        let utterance_mode = Arc::new(AtomicU8::new(0));
         let asr_busy = Arc::new(AtomicBool::new(false));
         let model_loaded = Arc::new(AtomicBool::new(false));
         let idle_unload_secs = Arc::new(AtomicU64::new(initial_cfg.idle_unload_secs));
@@ -981,6 +1030,7 @@ impl AsrWorker {
         let flags_shared = Arc::clone(&abort_flags);
         let active_shared = Arc::clone(&active_utterance_id);
         let finalizing_shared = Arc::clone(&finalizing_utterance_id);
+        let mode_shared = Arc::clone(&utterance_mode);
         let busy_shared = Arc::clone(&asr_busy);
         let loaded_shared = Arc::clone(&model_loaded);
         let unload_shared = Arc::clone(&idle_unload_secs);
@@ -1001,15 +1051,15 @@ impl AsrWorker {
                 push_ev(TranscriptEvent::ModelError(
                     "onnxruntime.dll missing".to_string(),
                 ));
-            } else if find_moonshine_model_dir().is_none() {
-                push_ev(TranscriptEvent::ModelError(
-                    "MOONSHINE v2 SMALL MISSING".to_string(),
-                ));
-            } else {
+            } else if let Some((model_label, _)) = find_moonshine_model_dir_for(&cfg_clone) {
                 push_ev(TranscriptEvent::ModelReady {
-                    name: "moonshine-v2-small-int8".to_string(),
+                    name: format!("{model_label}-int8"),
                     vad_active: find_silero_vad_onnx_path().is_some(),
                 });
+            } else {
+                push_ev(TranscriptEvent::ModelError(
+                    "MOONSHINE v2 MODEL MISSING".to_string(),
+                ));
             }
 
             let mut current_cfg = cfg_clone;
@@ -1023,7 +1073,15 @@ impl AsrWorker {
                 strip_fillers: current_cfg.strip_fillers,
                 collapse_stutters: current_cfg.collapse_stutters,
                 strip_tags: current_cfg.strip_tags,
+                spoken_punctuation: current_cfg.spoken_punctuation,
             });
+            let active_mode = || -> DictationMode {
+                if mode_shared.load(Ordering::Acquire) == 1 {
+                    DictationMode::Raw
+                } else {
+                    DictationMode::Polished
+                }
+            };
             let mut acc_utterance_id = 0u64;
             let mut accumulated_raw = String::new();
             let mut post_vad_diag: Vec<f32> = Vec::new();
@@ -1044,12 +1102,15 @@ impl AsrWorker {
                 }
             };
 
-            let ensure_loaded = |eng: &mut Option<MoonshineEngine>, load_ms_out: &mut u32| -> Result<(), String> {
+            let ensure_loaded = |eng: &mut Option<MoonshineEngine>,
+                                 cfg: &AppConfig,
+                                 load_ms_out: &mut u32|
+             -> Result<(), String> {
                 if eng.is_some() {
                     return Ok(());
                 }
                 let t0 = Instant::now();
-                let loaded = MoonshineEngine::load_default()?;
+                let loaded = MoonshineEngine::load_for_config(cfg)?;
                 *load_ms_out = t0.elapsed().as_millis() as u32;
                 *eng = Some(loaded);
                 loaded_shared.store(true, Ordering::Release);
@@ -1145,12 +1206,19 @@ impl AsrWorker {
                             strip_fillers: new_cfg.strip_fillers,
                             collapse_stutters: new_cfg.collapse_stutters,
                             strip_tags: new_cfg.strip_tags,
+                            spoken_punctuation: new_cfg.spoken_punctuation,
                         });
                         current_cfg = new_cfg;
+                        if let Some((model_label, _)) = find_moonshine_model_dir_for(&current_cfg) {
+                            push_ev(TranscriptEvent::ModelReady {
+                                name: format!("{model_label}-int8"),
+                                vad_active: find_silero_vad_onnx_path().is_some(),
+                            });
+                        }
                     }
                     ControlJob::PrepareModel => {
                         busy_shared.store(true, Ordering::Release);
-                        if let Err(e) = ensure_loaded(&mut engine, &mut last_load_ms) {
+                        if let Err(e) = ensure_loaded(&mut engine, &current_cfg, &mut last_load_ms) {
                             push_ev(TranscriptEvent::ModelError(e));
                         } else if let Some(ref mut m) = engine {
                             m.reset();
@@ -1170,7 +1238,7 @@ impl AsrWorker {
                             continue;
                         }
                         busy_shared.store(true, Ordering::Release);
-                        if let Err(e) = ensure_loaded(&mut engine, &mut last_load_ms) {
+                        if let Err(e) = ensure_loaded(&mut engine, &current_cfg, &mut last_load_ms) {
                             pcm_16k.fill(0.0);
                             busy_shared.store(false, Ordering::Release);
                             push_ev(TranscriptEvent::Error {
@@ -1196,11 +1264,13 @@ impl AsrWorker {
                         }
                         match res {
                             Ok(raw) => {
-                                let clean = post_processor.process(&raw);
+                                let mode = active_mode();
+                                let clean = post_processor.process_with_mode(&raw, mode);
                                 push_ev(TranscriptEvent::Final {
                                     utterance_id,
                                     text: clean,
                                     latency_ms: t0.elapsed().as_millis() as u32,
+                                    mode,
                                 });
                             }
                             Err(msg) => {
@@ -1249,7 +1319,7 @@ impl AsrWorker {
                         }
 
                         busy_shared.store(true, Ordering::Release);
-                        if let Err(e) = ensure_loaded(&mut engine, &mut last_load_ms) {
+                        if let Err(e) = ensure_loaded(&mut engine, &current_cfg, &mut last_load_ms) {
                             pcm_16k.fill(0.0);
                             busy_shared.store(false, Ordering::Release);
                             clear_session(
@@ -1339,9 +1409,10 @@ impl AsrWorker {
                                         if let Some(ref mut m) = engine {
                                             m.reset();
                                         }
+                                        let mode = active_mode();
                                         if is_final_utterance {
-                                            let clean_text =
-                                                post_processor.process(&accumulated_raw);
+                                            let clean_text = post_processor
+                                                .process_with_mode(&accumulated_raw, mode);
                                             let raw_copy = accumulated_raw.clone();
                                             let asr_ms_copy = total_asr_ms;
                                             finish_diag(
@@ -1364,14 +1435,16 @@ impl AsrWorker {
                                                 utterance_id,
                                                 text: clean_text,
                                                 latency_ms: release_ms,
+                                                mode,
                                             });
                                         } else {
-                                            let partial =
-                                                post_processor.process(&accumulated_raw);
+                                            let partial = post_processor
+                                                .process_with_mode(&accumulated_raw, mode);
                                             if !partial.is_empty() {
                                                 push_ev(TranscriptEvent::Partial {
                                                     utterance_id,
                                                     text: partial,
+                                                    mode,
                                                 });
                                             }
                                             drop(stats);
@@ -1379,12 +1452,15 @@ impl AsrWorker {
                                     } else {
                                         // Live partial straight from cached encoded frames
                                         total_asr_ms = total_asr_ms.saturating_add(release_ms);
+                                        let mode = active_mode();
                                         let preview = merge_chunk_text(&accumulated_raw, &raw);
-                                        let clean_partial = post_processor.process(&preview);
+                                        let clean_partial =
+                                            post_processor.process_with_mode(&preview, mode);
                                         if !clean_partial.is_empty() {
                                             push_ev(TranscriptEvent::Partial {
                                                 utterance_id,
                                                 text: clean_partial,
+                                                mode,
                                             });
                                         }
                                     }
@@ -1407,7 +1483,8 @@ impl AsrWorker {
                             }
                         } else if is_final_utterance {
                             // Segment ended with zero memory frames -> emit Final cleanly
-                            let clean_text = post_processor.process(&accumulated_raw);
+                            let mode = active_mode();
+                            let clean_text = post_processor.process_with_mode(&accumulated_raw, mode);
                             finish_diag(
                                 utterance_id,
                                 &accumulated_raw,
@@ -1428,6 +1505,7 @@ impl AsrWorker {
                                 utterance_id,
                                 text: clean_text,
                                 latency_ms: 0,
+                                mode,
                             });
                         }
                     }
@@ -1475,9 +1553,11 @@ impl AsrWorker {
                                 utterance_id,
                                 text: String::new(),
                                 latency_ms: 0,
+                                mode: active_mode(),
                             });
                         } else if acc_utterance_id == utterance_id {
-                            let clean_text = post_processor.process(&accumulated_raw);
+                            let mode = active_mode();
+                            let clean_text = post_processor.process_with_mode(&accumulated_raw, mode);
                             let raw_copy = accumulated_raw.clone();
                             let asr_ms_copy = total_asr_ms;
                             finish_diag(
@@ -1500,6 +1580,7 @@ impl AsrWorker {
                                 utterance_id,
                                 text: clean_text,
                                 latency_ms: asr_ms_copy,
+                                mode,
                             });
                         } else {
                             finish_diag(
@@ -1516,6 +1597,7 @@ impl AsrWorker {
                                 utterance_id,
                                 text: String::new(),
                                 latency_ms: 0,
+                                mode: active_mode(),
                             });
                         }
                         last_activity = Instant::now();
@@ -1532,6 +1614,7 @@ impl AsrWorker {
             abort_flags,
             active_utterance_id,
             finalizing_utterance_id,
+            utterance_mode,
             asr_busy,
             model_loaded,
             idle_unload_secs,
@@ -1595,6 +1678,17 @@ impl AsrWorker {
     }
 
     pub fn begin_utterance(&self) -> u64 {
+        self.begin_utterance_with_mode(DictationMode::Polished)
+    }
+
+    pub fn begin_utterance_with_mode(&self, mode: DictationMode) -> u64 {
+        self.utterance_mode.store(
+            match mode {
+                DictationMode::Polished => 0,
+                DictationMode::Raw => 1,
+            },
+            Ordering::Release,
+        );
         let next = self.active_utterance_id.fetch_add(1, Ordering::AcqRel) + 1;
         self.abort_flags
             .cancel_utterance
@@ -1668,7 +1762,24 @@ impl Drop for AsrWorker {
     }
 }
 
-/// Merges overlapping chunk transcripts while deduplicating 1..4 repeated edge words.
+fn trim_repetition_loop(tokens: &mut Vec<i64>) -> bool {
+    let n = tokens.len();
+    for period in 1..=3 {
+        let span = period * 3;
+        if n >= span {
+            let tail = &tokens[n - span..];
+            if tail[..period] == tail[period..period * 2]
+                && tail[period..period * 2] == tail[period * 2..]
+            {
+                tokens.truncate(n - period * 2);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Merges overlapping chunk transcripts while deduplicating 1..6 repeated edge words.
 pub fn merge_chunk_text(existing: &str, addition: &str) -> String {
     let a = existing.trim();
     let b = addition.trim();
@@ -1686,7 +1797,7 @@ pub fn merge_chunk_text(existing: &str, addition: &str) -> String {
             .to_ascii_lowercase()
     };
 
-    let max_k = words_a.len().min(words_b.len()).min(4);
+    let max_k = words_a.len().min(words_b.len()).min(6);
     let mut overlap = 0usize;
     for k in (1..=max_k).rev() {
         let tail_a = &words_a[words_a.len() - k..];
@@ -1749,6 +1860,21 @@ mod tests {
             merge_chunk_text("First sentence.", "Second sentence."),
             "First sentence. Second sentence."
         );
+    }
+
+    #[test]
+    fn repetition_loop_guard_trims_degenerate_cycles() {
+        let mut single = vec![10, 20, 30, 30, 30];
+        assert!(trim_repetition_loop(&mut single));
+        assert_eq!(single, vec![10, 20, 30]);
+
+        let mut pair = vec![5, 12, 13, 12, 13, 12, 13];
+        assert!(trim_repetition_loop(&mut pair));
+        assert_eq!(pair, vec![5, 12, 13]);
+
+        let mut normal = vec![5, 12, 12, 13];
+        assert!(!trim_repetition_loop(&mut normal));
+        assert_eq!(normal, vec![5, 12, 12, 13]);
     }
 
     #[test]

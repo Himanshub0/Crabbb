@@ -5,10 +5,13 @@ mod audio;
 mod cleanup;
 mod config;
 mod diag;
+mod downloader;
+mod history;
 mod hud;
 mod injector;
 mod ort;
 mod pipeline;
+mod rewrite;
 mod settings;
 mod speccheck;
 mod vad;
@@ -19,6 +22,7 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use asr::{find_sample_wav, AsrWorker};
 use audio::MicRecorder;
@@ -26,10 +30,12 @@ use config::AppConfig;
 use diag::load_wav_any_to_16k_mono;
 use hud::{HudPhase, HudRenderer, HudState};
 use injector::InjectOutcome;
-use pipeline::TranscriptEvent;
+use pipeline::{DictationMode, TranscriptEvent};
 use settings::{
-    open_or_focus_settings, post_jfk_result_to_settings, take_pending_applied_config,
-    SettingsLaunchContext, WM_APP_APPLY_CONFIG, WM_APP_RUN_JFK_TEST, WM_APP_UNLOAD_NOW,
+    is_scratchpad_target, open_or_focus_settings, post_download_update_to_settings,
+    post_jfk_result_to_settings, post_scratchpad_final_text, post_scratchpad_live_text,
+    take_pending_applied_config, SettingsLaunchContext, WM_APP_APPLY_CONFIG, WM_APP_RUN_JFK_TEST,
+    WM_APP_UNLOAD_NOW,
 };
 use win32::*;
 
@@ -37,6 +43,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_HOTKEY_STATE: u32 = WM_APP + 2;
 const WM_ASR_RESULT: u32 = WM_APP + 3;
 const WM_BLUR_READY: u32 = WM_APP + 4;
+pub const WM_DOWNLOAD_UPDATE: u32 = WM_APP + 5;
 
 const HOTKEY_RALT_DOWN: usize = 1;
 const HOTKEY_RALT_UP: usize = 2;
@@ -44,10 +51,14 @@ const HOTKEY_CANCEL: usize = 3;
 const HOTKEY_TOGGLE: usize = 4;
 const HOTKEY_PASTE_LAST: usize = 5;
 const HOTKEY_SETTINGS: usize = 6;
+const HOTKEY_RAW_DOWN: usize = 7;
+const HOTKEY_RAW_UP: usize = 8;
+const HOTKEY_EDIT_MODE: usize = 9;
 
 const TIMER_FRAME: usize = 1;
 const TIMER_PHASE: usize = 2;
 const TIMER_FINALIZE_WATCHDOG: usize = 3;
+const TIMER_DOUBLE_TAP: usize = 4;
 
 const CMD_TOGGLE_HANDSFREE: usize = 1000;
 const CMD_TEST_SAMPLE: usize = 1001;
@@ -65,24 +76,38 @@ static BLUR_H: AtomicI32 = AtomicI32::new(0);
 static BLUR_GEN: AtomicU64 = AtomicU64::new(0);
 static BLUR_PENDING: Mutex<Option<(u64, isize, i32, i32, RECT)>> = Mutex::new(None);
 static RALT_DOWN: AtomicBool = AtomicBool::new(false);
+static RAW_DOWN: AtomicBool = AtomicBool::new(false);
 static TOGGLE_SPACE_HELD: AtomicBool = AtomicBool::new(false);
 static PASTE_V_HELD: AtomicBool = AtomicBool::new(false);
+static EDIT_KEY_HELD: AtomicBool = AtomicBool::new(false);
 static SETTINGS_KEY_HELD: AtomicBool = AtomicBool::new(false);
 static DICTATION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 static PTT_VK: AtomicU32 = AtomicU32::new(VK_RMENU);
+static RAW_PTT_VK: AtomicU32 = AtomicU32::new(VK_RCONTROL);
 static TOGGLE_VK: AtomicU32 = AtomicU32::new(VK_SPACE);
 static TOGGLE_NEEDS_MODS: AtomicBool = AtomicBool::new(true);
 static PASTE_VK: AtomicU32 = AtomicU32::new(VK_V as u32);
 static PASTE_NEEDS_MODS: AtomicBool = AtomicBool::new(true);
+static EDIT_VK: AtomicU32 = AtomicU32::new(VK_E);
+static EDIT_NEEDS_MODS: AtomicBool = AtomicBool::new(true);
 
-fn sync_hotkey_bindings(cfg: &AppConfig) {
-    let ptt = match cfg.ptt_key.trim().to_ascii_lowercase().as_str() {
+fn parse_ptt_vk(name: &str) -> u32 {
+    match name.trim().to_ascii_lowercase().as_str() {
         "rightctrl" | "rctrl" => VK_RCONTROL,
         "f9" => VK_F9,
+        "none" | "off" | "" => 0,
         _ => VK_RMENU,
-    };
+    }
+}
+
+fn sync_hotkey_bindings(cfg: &AppConfig) {
+    let ptt = parse_ptt_vk(&cfg.ptt_key);
+    let ptt = if ptt == 0 { VK_RMENU } else { ptt };
     PTT_VK.store(ptt, Ordering::Release);
+
+    let raw_ptt = parse_ptt_vk(&cfg.raw_ptt_key);
+    RAW_PTT_VK.store(if raw_ptt == ptt { 0 } else { raw_ptt }, Ordering::Release);
 
     if cfg.toggle_key.eq_ignore_ascii_case("F8") {
         TOGGLE_VK.store(VK_F8, Ordering::Release);
@@ -99,6 +124,20 @@ fn sync_hotkey_bindings(cfg: &AppConfig) {
         PASTE_VK.store(VK_V as u32, Ordering::Release);
         PASTE_NEEDS_MODS.store(true, Ordering::Release);
     }
+
+    if cfg.edit_mode_key.eq_ignore_ascii_case("F9") {
+        EDIT_VK.store(VK_F9, Ordering::Release);
+        EDIT_NEEDS_MODS.store(false, Ordering::Release);
+    } else {
+        EDIT_VK.store(VK_E, Ordering::Release);
+        EDIT_NEEDS_MODS.store(true, Ordering::Release);
+    }
+}
+
+struct PendingEdit {
+    target_hwnd: HWND,
+    selected_text: String,
+    prev_clipboard: Option<String>,
 }
 
 struct AppContext {
@@ -121,6 +160,10 @@ struct AppContext {
     active_utterance_id: u64,
     jfk_test_uid: u64,
     toggle_mode: bool,
+    active_mode: DictationMode,
+    ptt_pressed_at: Option<Instant>,
+    ptt_pending_latch: bool,
+    pending_edit: Option<PendingEdit>,
     lock_focus: bool,
     target_hwnd: HWND,
     last_transcript: String,
@@ -158,10 +201,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
             let is_down = wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN;
             let is_up = wparam == WM_KEYUP || wparam == WM_SYSKEYUP;
             let ptt_vk = PTT_VK.load(Ordering::Relaxed);
+            let raw_ptt_vk = RAW_PTT_VK.load(Ordering::Relaxed);
             let toggle_vk = TOGGLE_VK.load(Ordering::Relaxed);
             let toggle_mods = TOGGLE_NEEDS_MODS.load(Ordering::Relaxed);
             let paste_vk = PASTE_VK.load(Ordering::Relaxed);
             let paste_mods = PASTE_NEEDS_MODS.load(Ordering::Relaxed);
+            let edit_vk = EDIT_VK.load(Ordering::Relaxed);
+            let edit_mods = EDIT_NEEDS_MODS.load(Ordering::Relaxed);
 
             if kb.vkCode == VK_RMENU {
                 let win_down = (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0
@@ -189,6 +235,16 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                     PostMessageW(hwnd, WM_HOTKEY_STATE, HOTKEY_RALT_UP, 0);
                     return 1;
                 }
+            } else if raw_ptt_vk != 0 && kb.vkCode == raw_ptt_vk {
+                if is_down {
+                    if !RAW_DOWN.swap(true, Ordering::Relaxed) {
+                        PostMessageW(hwnd, WM_HOTKEY_STATE, HOTKEY_RAW_DOWN, 0);
+                    }
+                    return 1;
+                } else if is_up && RAW_DOWN.swap(false, Ordering::Relaxed) {
+                    PostMessageW(hwnd, WM_HOTKEY_STATE, HOTKEY_RAW_UP, 0);
+                    return 1;
+                }
             } else if kb.vkCode == toggle_vk {
                 if is_down {
                     let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
@@ -214,6 +270,20 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                         return 1;
                     }
                 } else if is_up && PASTE_V_HELD.swap(false, Ordering::Relaxed) {
+                    return 1;
+                }
+            } else if kb.vkCode == edit_vk {
+                if is_down {
+                    let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                    let alt = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0
+                        || RALT_DOWN.load(Ordering::Relaxed);
+                    if !edit_mods || (ctrl && alt) {
+                        if !EDIT_KEY_HELD.swap(true, Ordering::Relaxed) {
+                            PostMessageW(hwnd, WM_HOTKEY_STATE, HOTKEY_EDIT_MODE, 0);
+                        }
+                        return 1;
+                    }
+                } else if is_up && EDIT_KEY_HELD.swap(false, Ordering::Relaxed) {
                     return 1;
                 }
             } else if kb.vkCode == VK_OEM_COMMA {
@@ -319,12 +389,9 @@ fn apply_basic_radial_blur(pixels: &mut [u32], w: usize, h: usize) {
     if w < 4 || h < 4 || pixels.len() < w * h {
         return;
     }
-
-    // Keep sharp copy for center-to-border radial blend, then blur `pixels` cleanly
     let sharp = pixels.to_vec();
     box_blur_2pass(pixels, w, h, 3);
 
-    // Precompute 1D squared normalized coordinates for radial border-to-center transition
     let cx = (w as f32) * 0.5;
     let cy = (h as f32) * 0.5;
     let mut dx2 = vec![0.0f32; w];
@@ -345,7 +412,6 @@ fn apply_basic_radial_blur(pixels: &mut [u32], w: usize, h: usize) {
 
         for x in 0..w {
             let d2 = dx2[x] + ny2;
-            // Mild ~5% at center, ramping smoothly to 100% blur at screen borders
             let t = ((d2 - 0.06) / 1.05).clamp(0.0, 1.0);
             let smooth = t * t * (3.0 - 2.0 * t);
             let m = (14.0 + smooth * 242.0) as u32;
@@ -358,14 +424,13 @@ fn apply_basic_radial_blur(pixels: &mut [u32], w: usize, h: usize) {
             let mg = (((orig >> 8) & 0xFF) * inv_m + ((blur >> 8) & 0xFF) * m) >> 8;
             let mb = ((orig & 0xFF) * inv_m + (blur & 0xFF) * m) >> 8;
 
-            // Subtle ~1% monochrome noise (±2..3 out of 255)
             let mut hval =
                 (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
             hval ^= hval >> 13;
             hval = hval.wrapping_mul(0xC2B2_AE35);
             hval ^= hval >> 16;
-            let n_raw = ((hval & 0xFF) as i32) - 128; // -128..127
-            let grain = (n_raw * 3) >> 7; // ~±2.5 (~1% of 255)
+            let n_raw = ((hval & 0xFF) as i32) - 128;
+            let grain = (n_raw * 3) >> 7;
 
             let r = (mr as i32 + grain).clamp(0, 255) as u32;
             let g = (mg as i32 + grain).clamp(0, 255) as u32;
@@ -412,8 +477,7 @@ unsafe fn capture_and_blur_screen(vr: RECT) -> (HBITMAP, i32, i32) {
     let hbm = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
     if hbm != 0 && !bits.is_null() {
         let old_bm = SelectObject(mem_dc, hbm);
-        // COLORONCOLOR is fast on DWM surfaces (avoids HALFTONE stall on capture)
-        SetStretchBltMode(mem_dc, 3);
+        SetStretchBltMode(mem_dc, 3); // COLORONCOLOR
         StretchBlt(mem_dc, 0, 0, bw, bh, screen_dc, vr.left, vr.top, vw, vh, SRCCOPY);
         SelectObject(mem_dc, old_bm);
 
@@ -526,6 +590,10 @@ fn enter_phase(ctx: &mut AppContext, phase: HudPhase, text: &str, badge: &str, h
     unsafe {
         KillTimer(ctx.hwnd, TIMER_PHASE);
         KillTimer(ctx.hwnd, TIMER_FINALIZE_WATCHDOG);
+        if phase != HudPhase::Listening {
+            KillTimer(ctx.hwnd, TIMER_DOUBLE_TAP);
+            ctx.ptt_pending_latch = false;
+        }
     }
     ctx.state.set_phase(phase, text, badge);
     if phase != HudPhase::Idle {
@@ -540,7 +608,11 @@ fn enter_phase(ctx: &mut AppContext, phase: HudPhase, text: &str, badge: &str, h
                     SetTimer(ctx.hwnd, TIMER_FRAME, 16, null());
                     ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                 }
+                if ctx.config.hud_visible && !is_scratchpad_target(ctx.target_hwnd) {
                 set_screen_blur(ctx, true);
+            } else {
+                set_screen_blur(ctx, false);
+            }
             }
         }
         HudPhase::Transcribing => {
@@ -553,7 +625,11 @@ fn enter_phase(ctx: &mut AppContext, phase: HudPhase, text: &str, badge: &str, h
                     }
                     ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                 }
-                set_screen_blur(ctx, ctx.model_ready);
+                if ctx.model_ready && !is_scratchpad_target(ctx.target_hwnd) {
+                set_screen_blur(ctx, true);
+            } else {
+                set_screen_blur(ctx, false);
+            }
             }
         }
         HudPhase::Done | HudPhase::Error => {
@@ -587,13 +663,19 @@ fn enter_phase(ctx: &mut AppContext, phase: HudPhase, text: &str, badge: &str, h
 }
 
 fn begin_listening(ctx: &mut AppContext, toggle_mode: bool) {
+    begin_listening_with_mode(ctx, toggle_mode, DictationMode::Polished);
+}
+
+fn begin_listening_with_mode(ctx: &mut AppContext, toggle_mode: bool, mode: DictationMode) {
     if !ctx.model_ready {
         enter_phase(ctx, HudPhase::Error, "LOADING MOONSHINE MODEL...", "WAIT", 1500);
         return;
     }
 
+    ctx.active_mode = mode;
+    ctx.ptt_pending_latch = false;
     ctx.target_hwnd = injector::capture_foreground_window();
-    let uid = ctx.asr.begin_utterance();
+    let uid = ctx.asr.begin_utterance_with_mode(mode);
     ctx.active_utterance_id = uid;
     ctx.toggle_mode = toggle_mode;
 
@@ -605,7 +687,11 @@ fn begin_listening(ctx: &mut AppContext, toggle_mode: bool) {
         return;
     }
 
-    let prompt = if toggle_mode {
+    let prompt = if ctx.pending_edit.is_some() {
+        "Speak edit command..."
+    } else if mode == DictationMode::Raw {
+        "Listening (Raw / Verbatim)..."
+    } else if toggle_mode {
         "Listening (Hands-Free · Esc cancels)..."
     } else {
         "Listening..."
@@ -617,10 +703,17 @@ fn finish_listening(ctx: &mut AppContext) {
     if ctx.state.phase != HudPhase::Listening {
         return;
     }
+    unsafe {
+        KillTimer(ctx.hwnd, TIMER_DOUBLE_TAP);
+    }
+    ctx.ptt_pending_latch = false;
     ctx.toggle_mode = false;
     ctx.asr.mark_finalizing(ctx.active_utterance_id);
     ctx.mic.stop_async();
-    let preview = if ctx.state.text.starts_with("Listening") {
+    let preview = if ctx.state.text.starts_with("Listening")
+        || ctx.state.text.starts_with("Locked")
+        || ctx.state.text.starts_with("Speak edit")
+    {
         "Finalizing...".to_string()
     } else {
         ctx.state.text.clone()
@@ -630,11 +723,38 @@ fn finish_listening(ctx: &mut AppContext) {
 
 fn cancel_dictation(ctx: &mut AppContext) {
     RALT_DOWN.store(false, Ordering::Relaxed);
+    RAW_DOWN.store(false, Ordering::Relaxed);
+    unsafe {
+        KillTimer(ctx.hwnd, TIMER_DOUBLE_TAP);
+    }
+    ctx.ptt_pending_latch = false;
+    ctx.pending_edit = None;
     ctx.toggle_mode = false;
     ctx.asr.cancel_current();
     ctx.active_utterance_id = ctx.asr.current_utterance_id();
     ctx.mic.cancel_async();
+    if is_scratchpad_target(ctx.target_hwnd) {
+        post_scratchpad_final_text(String::new());
+    }
     enter_phase(ctx, HudPhase::Idle, "", "", 0);
+}
+
+fn begin_edit_mode(ctx: &mut AppContext) {
+    if ctx.state.phase == HudPhase::Listening {
+        finish_listening(ctx);
+        return;
+    }
+    let target_hwnd = injector::capture_foreground_window();
+    let Some((selected_text, prev_clipboard)) = injector::capture_selection_via_clipboard() else {
+        enter_phase(ctx, HudPhase::Error, "Highlight text first", "NO SEL", 1500);
+        return;
+    };
+    ctx.pending_edit = Some(PendingEdit {
+        target_hwnd,
+        selected_text,
+        prev_clipboard,
+    });
+    begin_listening_with_mode(ctx, true, DictationMode::Polished);
 }
 
 fn launch_settings_window(ctx: &AppContext) {
@@ -790,6 +910,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     if ctx.state.phase == HudPhase::Transcribing && ctx.model_ready {
                         cancel_dictation(ctx);
                     }
+                } else if wparam == TIMER_DOUBLE_TAP {
+                    KillTimer(ctx.hwnd, TIMER_DOUBLE_TAP);
+                    if ctx.ptt_pending_latch && ctx.state.phase == HudPhase::Listening {
+                        ctx.ptt_pending_latch = false;
+                        finish_listening(ctx);
+                    }
                 }
             });
             0
@@ -797,14 +923,60 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         WM_HOTKEY_STATE => {
             with_app(|ctx| match wparam {
                 HOTKEY_RALT_DOWN => {
-                    if ctx.state.phase == HudPhase::Listening && ctx.toggle_mode {
+                    if ctx.ptt_pending_latch && ctx.state.phase == HudPhase::Listening {
+                        unsafe {
+                            KillTimer(ctx.hwnd, TIMER_DOUBLE_TAP);
+                        }
+                        ctx.ptt_pending_latch = false;
+                        ctx.toggle_mode = true;
+                        ctx.state.text = "Locked (Hands-Free · Esc cancels)...".to_string();
+                        ctx.renderer.paint(
+                            ctx.hwnd,
+                            ctx.width,
+                            ctx.height,
+                            ctx.dpi_scale,
+                            &ctx.state,
+                        );
+                    } else if ctx.state.phase == HudPhase::Listening && ctx.toggle_mode {
                         finish_listening(ctx);
                     } else if ctx.state.phase != HudPhase::Listening {
-                        begin_listening(ctx, false);
+                        ctx.ptt_pressed_at = Some(Instant::now());
+                        begin_listening_with_mode(ctx, false, DictationMode::Polished);
                     }
                 }
                 HOTKEY_RALT_UP => {
                     if ctx.state.phase == HudPhase::Listening && !ctx.toggle_mode {
+                        let quick_tap = ctx.config.double_tap_lock
+                            && ctx
+                                .ptt_pressed_at
+                                .is_some_and(|t| t.elapsed().as_millis() <= 260);
+                        if quick_tap {
+                            ctx.ptt_pending_latch = true;
+                            unsafe {
+                                SetTimer(
+                                    ctx.hwnd,
+                                    TIMER_DOUBLE_TAP,
+                                    ctx.config.double_tap_window_ms.clamp(120, 600),
+                                    null(),
+                                );
+                            }
+                        } else {
+                            finish_listening(ctx);
+                        }
+                    }
+                }
+                HOTKEY_RAW_DOWN => {
+                    if ctx.state.phase == HudPhase::Listening && ctx.toggle_mode {
+                        finish_listening(ctx);
+                    } else if ctx.state.phase != HudPhase::Listening {
+                        begin_listening_with_mode(ctx, false, DictationMode::Raw);
+                    }
+                }
+                HOTKEY_RAW_UP => {
+                    if ctx.state.phase == HudPhase::Listening
+                        && !ctx.toggle_mode
+                        && ctx.active_mode == DictationMode::Raw
+                    {
                         finish_listening(ctx);
                     }
                 }
@@ -812,8 +984,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     if ctx.state.phase == HudPhase::Listening {
                         finish_listening(ctx);
                     } else {
-                        begin_listening(ctx, true);
+                        begin_listening_with_mode(ctx, true, DictationMode::Polished);
                     }
+                }
+                HOTKEY_EDIT_MODE => {
+                    begin_edit_mode(ctx);
                 }
                 HOTKEY_CANCEL => {
                     cancel_dictation(ctx);
@@ -826,6 +1001,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 }
                 _ => {}
             });
+            0
+        }
+        WM_DOWNLOAD_UPDATE => {
+            post_download_update_to_settings();
             0
         }
         WM_BLUR_READY => {
@@ -893,13 +1072,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             ctx.model_ready = false;
                             enter_phase(ctx, HudPhase::Error, &err, "ERROR", 2500);
                         }
-                        TranscriptEvent::Partial { utterance_id, text } => {
+                        TranscriptEvent::Partial {
+                            utterance_id,
+                            text,
+                            mode: _,
+                        } => {
                             if utterance_id == ctx.active_utterance_id
                                 && ctx.config.show_live_preview
                                 && matches!(ctx.state.phase, HudPhase::Listening | HudPhase::Transcribing)
                                 && !text.is_empty()
                             {
-                                ctx.state.text = tail_preview(&text, 64);
+                                if is_scratchpad_target(ctx.target_hwnd) {
+                                    post_scratchpad_live_text(text.clone());
+                                }
+                                let preview = tail_preview(&text, 64);
+                                ctx.state.set_live_text(&preview);
                                 sync_hud_width(ctx, false);
                                 ctx.renderer.paint(
                                     ctx.hwnd,
@@ -914,6 +1101,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             utterance_id,
                             text,
                             latency_ms,
+                            mode,
                         } => {
                             if utterance_id != ctx.active_utterance_id {
                                 continue;
@@ -924,9 +1112,82 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                 post_jfk_result_to_settings(format!("{latency_ms} ms — \"{snippet}\""));
                             }
                             if text.is_empty() {
+                                ctx.pending_edit = None;
+                                if is_scratchpad_target(ctx.target_hwnd) {
+                                    post_scratchpad_final_text(String::new());
+                                }
                                 enter_phase(ctx, HudPhase::Idle, "", "", 0);
+                            } else if let Some(edit) = ctx.pending_edit.take() {
+                                let (rewritten, tag) = rewrite::rewrite_selection(
+                                    &edit.selected_text,
+                                    &text,
+                                    ctx.config.byok_enabled,
+                                    &ctx.config.byok_endpoint,
+                                    &ctx.config.byok_model,
+                                );
+                                ctx.last_transcript = rewritten.clone();
+                                let _ = history::append_history_entry(&history::HistoryEntry {
+                                    timestamp_unix: history::now_unix_secs(),
+                                    mode: tag.to_string(),
+                                    asr_ms: latency_ms,
+                                    model: ctx.model_name.clone(),
+                                    text: rewritten.clone(),
+                                });
+                                match injector::replace_selection_preserving_clipboard(
+                                    &rewritten,
+                                    edit.target_hwnd,
+                                    edit.prev_clipboard,
+                                    ctx.config.clipboard_restore_ms,
+                                ) {
+                                    Ok(InjectOutcome::BlockedPassword) => {
+                                        enter_phase(
+                                            ctx,
+                                            HudPhase::Error,
+                                            "Blocked in password field",
+                                            "SAFE",
+                                            1800,
+                                        );
+                                    }
+                                    Ok(InjectOutcome::FocusChanged) => {
+                                        enter_phase(
+                                            ctx,
+                                            HudPhase::Done,
+                                            "Focus moved — press Ctrl+Alt+V to paste",
+                                            "HELD",
+                                            2400,
+                                        );
+                                    }
+                                    Ok(InjectOutcome::Injected) => {
+                                        let badge = format!("{latency_ms}ms · {tag}");
+                                        let preview = tail_preview(&rewritten, 72);
+                                        enter_phase(ctx, HudPhase::Done, &preview, &badge, 1200);
+                                    }
+                                    Err(e) => {
+                                        enter_phase(ctx, HudPhase::Error, &e, "PASTE ERR", 1800);
+                                    }
+                                }
+                            } else if is_scratchpad_target(ctx.target_hwnd) {
+                                ctx.last_transcript = text.clone();
+                                let _ = history::append_history_entry(&history::HistoryEntry {
+                                    timestamp_unix: history::now_unix_secs(),
+                                    mode: mode.badge_label().to_string(),
+                                    asr_ms: latency_ms,
+                                    model: ctx.model_name.clone(),
+                                    text: text.clone(),
+                                });
+                                post_scratchpad_final_text(text.clone());
+                                let badge = format!("{latency_ms}ms · {}", mode.badge_label());
+                                let preview = tail_preview(&text, 72);
+                                enter_phase(ctx, HudPhase::Done, &preview, &badge, 1200);
                             } else {
                                 ctx.last_transcript = text.clone();
+                                let _ = history::append_history_entry(&history::HistoryEntry {
+                                    timestamp_unix: history::now_unix_secs(),
+                                    mode: mode.badge_label().to_string(),
+                                    asr_ms: latency_ms,
+                                    model: ctx.model_name.clone(),
+                                    text: text.clone(),
+                                });
                                 match injector::inject_text_with_opts(
                                     &text,
                                     Some(ctx.target_hwnd),
@@ -953,7 +1214,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                         );
                                     }
                                     Ok(InjectOutcome::Injected) => {
-                                        let badge = format!("{latency_ms}ms · LOCAL");
+                                        let badge = format!("{latency_ms}ms · {}", mode.badge_label());
                                         let preview = tail_preview(&text, 72);
                                         enter_phase(ctx, HudPhase::Done, &preview, &badge, 1200);
                                     }
@@ -1308,7 +1569,7 @@ fn main() {
 
         let dpi = GetDpiForWindow(hwnd);
         let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
-        let width = (220.0 * dpi_scale).round() as i32;
+        let width = (260.0 * dpi_scale).round() as i32;
         let height = (48.0 * dpi_scale).round() as i32;
         let margin_bottom = (28.0 * dpi_scale).round() as i32;
         let x = work_area.left + ((work_area.right - work_area.left) - width) / 2;
@@ -1318,6 +1579,7 @@ fn main() {
 
         let blur_class_name = wide("CrabbScreenBlurClass");
         let blur_title = wide("Crabb Screen Blur");
+        let arrow_cursor = LoadCursorW(0, 32512 as *const u16);
         let blur_wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
@@ -1377,7 +1639,7 @@ fn main() {
                 blur_hwnd,
                 blur_active: false,
                 work_area,
-                logical_width: 220.0,
+                logical_width: 260.0,
                 width,
                 height,
                 dpi_scale,
@@ -1392,6 +1654,10 @@ fn main() {
                 active_utterance_id: 0,
                 jfk_test_uid: 0,
                 toggle_mode: false,
+                active_mode: DictationMode::Polished,
+                ptt_pressed_at: None,
+                ptt_pending_latch: false,
+                pending_edit: None,
                 lock_focus: lock_default,
                 target_hwnd: 0,
                 last_transcript: String::new(),

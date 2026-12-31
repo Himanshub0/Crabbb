@@ -18,7 +18,7 @@ const OVERLAP_FRAMES: usize = 5; // 160ms overlap across forced max-chunk splits
 const MAX_CHUNK_FRAMES: usize = 2000; // 64s max continuous speech segment (< 82s Moonshine 4096 pos limit)
 const MIN_VOICED_FRAMES: usize = 5; // 160ms minimum voiced speech to reject accidental taps
 const HOLD_PARTIAL_MIN_VOICED_FRAMES: usize = 47; // >= 1.504s voiced speech before HUD partials in Hold-to-Talk
-const PARTIAL_CADENCE_SAMPLES: usize = 16_000 * 650 / 1000; // ~650ms between live partial decodes
+const PARTIAL_CADENCE_SAMPLES: usize = 16_000 * 420 / 1000; // ~420ms between live partial decodes
 const SILENCE_BOUNDARY_PAD: usize = 3840; // 240ms = 6 * 640 clean boundary padding
 
 const SILERO_CONTEXT_SAMPLES: usize = 64;
@@ -460,11 +460,12 @@ impl SpeechSegmenter {
         }
 
         if trim_tail_click && self.silence_streak >= 2 {
-            let excess = self.silence_streak.saturating_sub(TRAILING_KEEP_FRAMES);
+            let excess = self.silence_streak.saturating_sub(2);
             let keep = self
                 .active_pcm
                 .len()
-                .saturating_sub(excess * VAD_FRAME_SAMPLES);
+                .saturating_sub(excess * VAD_FRAME_SAMPLES)
+                .max(self.streamed_samples);
             self.active_pcm.truncate(keep);
         }
 

@@ -17,7 +17,20 @@
 
 ## Overview
 
-**Crabb** is a lightweight, privacy-first Windows dictation utility built in native Rust (`native/Cargo.toml`) directly against Win32 APIs, an acrylic/GDI+ floating HUD, **Silero VAD**, and **Moonshine v2 Small (123M INT8 ONNX)** running locally over `onnxruntime.dll` — with zero third-party Rust crates, zero cloud dependencies, and zero runtime network calls.
+**Crabb** is a lightweight, privacy-first Windows dictation utility built in native Rust (`native/Cargo.toml`) directly against Win32 APIs, a floating typewriter HUD with mild radial screen blur, **Silero VAD**, and **Moonshine v2 (Tiny / Small / Medium INT8 ONNX)** running locally over `onnxruntime.dll` — with zero third-party Rust crates, zero cloud dependencies, and zero runtime network calls.
+
+---
+
+## What's New in Latest Update
+
+- **Floating Typewriter HUD & Radial Screen Blur:** Pure white `Courier New` floating captions with character-by-character typewriter animation and a blinking `_` carriage cursor, paired with an instant background-thread center-to-border radial blur (`1%` subtle grain, zero input blocking).
+- **Vintage Mechanical Typewriter Control Deck (`native/src/settings.rs`):** Enamel-chassis & cotton-paper UI with private in-memory font loading, beveled keycaps, carriage-ruler telemetry footer, and new tabs:
+  - **History (`native/src/history.rs`):** Searchable local transcript history (up to 500 entries) with one-click copy.
+  - **Scratchpad Desk (`scratchpad.md`):** Typewriter-ruled local pad with `INSERT LAST` and live dictation typewriter animation (`CARRIAGE: TYPING _`).
+  - **Model Manager (`native/src/downloader.rs`):** Resumable WinHTTP + BCrypt SHA-256 downloads for **Moonshine v2 Tiny**, **Small**, and **Medium**, plus one-click `USE` / `DELETE` across discovered local models (with `for-tests-*` dummy stubs filtered out).
+  - **Edit Mode & Optional BYOK Rewrite (`native/src/rewrite.rs`):** Voice-driven inline selection editing (`Ctrl+Shift+E`) with deterministic local transforms and optional BYOK OpenAI-compatible rewrite endpoint.
+  - **PC Specs (`native/src/speccheck/mod.rs`) & Audio Cues (`native/src/sound.rs`):** Integrated system hardware/GPU inspection in Diagnostics and toggleable mechanical audio cues.
+- **Transcription & Reliability Improvements:** Greedy decoder 1/2/3-token repetition-loop guard, 6-word overlap chunk merging, faster `420 ms` live partial cadence, key-release tail click trimming, Double-Tap `Right Alt` lock, Spoken Punctuation, and `Ctrl+Alt+V` modifier-release fixes.
 
 ---
 

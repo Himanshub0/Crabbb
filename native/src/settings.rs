@@ -14,11 +14,21 @@ use crate::config::{
     select_auto_model, sync_windows_startup, AppConfig, DiscoveredModel,
 };
 use crate::diag::{clear_diag_dumps, diag_dir_path};
+use crate::downloader::{
+    cancel_active_download, current_download_state, delete_installed_model, is_model_installed,
+    start_model_download, DownloadState, MODEL_CATALOG,
+};
+use crate::history::{clear_history, filter_history, load_history, HistoryEntry};
+use crate::injector;
 use crate::ort::candidate_roots;
+use crate::rewrite::{delete_byok_api_key, has_byok_api_key, save_byok_api_key};
 use crate::win32::*;
 
 pub const WM_SETTINGS_JFK_RESULT: u32 = WM_APP + 20;
 pub const WM_SETTINGS_ASR_STATUS: u32 = WM_APP + 21;
+pub const WM_SETTINGS_DOWNLOAD_UPDATE: u32 = WM_APP + 22;
+pub const WM_SETTINGS_SCRATCHPAD_LIVE: u32 = WM_APP + 23;
+pub const WM_SETTINGS_SCRATCHPAD_FINAL: u32 = WM_APP + 24;
 
 // Custom messages posted from Settings -> Main HUD window
 pub const WM_APP_APPLY_CONFIG: u32 = WM_APP + 30;
@@ -29,10 +39,15 @@ const TIMER_TELEMETRY: usize = 101;
 const TIMER_RMS: usize = 102;
 const TIMER_FEEDBACK: usize = 103;
 const TIMER_RESET_ARM: usize = 104;
+const TIMER_SCRATCHPAD_TYPE: usize = 105;
 
 const ID_EDIT_VOCAB: isize = 201;
 const ID_EDIT_DICT: isize = 202;
 const ID_EDIT_SNIPPETS: isize = 203;
+const ID_EDIT_HIST_SEARCH: isize = 204;
+const ID_EDIT_SCRATCHPAD: isize = 205;
+const ID_EDIT_BYOK_ENDPOINT: isize = 206;
+const ID_EDIT_BYOK_KEY: isize = 207;
 
 // Vintage Mechanical Typewriter Palette ("Enamel Chassis & Cotton Paper", COLORREF = 0x00BBGGRR)
 const CLR_RAIL: u32 = 0x00_1B_1D_1F; // #1F1D1B enamel body
@@ -74,16 +89,20 @@ enum Tab {
     AudioVad = 1,
     ControlsSafety = 2,
     WordsRules = 3,
-    Diagnostics = 4,
+    History = 4,
+    Scratchpad = 5,
+    Diagnostics = 6,
 }
 
 #[derive(Clone)]
 enum HitAction {
     SelectTab(Tab),
     SetRamTier(&'static str),
-    SetEngine(&'static str),
     OpenModelMenu(RECT),
-    SetLanguage(&'static str),
+    SelectModel(String),
+    DownloadModel(&'static str),
+    CancelDownload,
+    DeleteModel(&'static str),
     SetIdleUnload(u64),
     OpenMicMenu(RECT),
     ToggleWarmMic,
@@ -91,18 +110,31 @@ enum HitAction {
     StepTogglePause(i32),
     RunJfkTest,
     SetPttKey(&'static str),
+    SetRawPttKey(&'static str),
+    ToggleDoubleTapLock,
     SetToggleKey(&'static str),
     SetPasteKey(&'static str),
+    SetEditModeKey(&'static str),
     ToggleLockFocus,
     ToggleHudVisible,
     ToggleLivePreview,
     SetSendInputMax(usize),
     SetClipboardRestore(u32),
     ToggleStartWithWindows,
+    ToggleByokEnabled,
+    SaveByokKey,
+    ClearByokKey,
     ToggleStripFillers,
     ToggleCollapseStutters,
     ToggleStripTags,
+    ToggleSpokenPunctuation,
     OpenCrabbFolder,
+    RefreshHistory,
+    ClearHistory,
+    CopyHistoryEntry(usize),
+    CopyScratchpad,
+    ClearScratchpad,
+    InsertLastToScratchpad,
     ToggleDiagEnabled,
     OpenDiagFolder,
     ClearDiagDumps,
@@ -482,9 +514,24 @@ struct SettingsState {
     vocab_saved: String,
     dict_saved: String,
     snippets_saved: String,
+    scratchpad_saved: String,
+    scratchpad_base_text: String,
+    scratchpad_target_text: String,
+    scratchpad_revealed_chars: usize,
+    scratchpad_type_started: std::time::Instant,
+    scratchpad_typing_live: bool,
     edit_vocab: HWND,
     edit_dict: HWND,
     edit_snippets: HWND,
+    edit_hist_search: HWND,
+    edit_scratchpad: HWND,
+    edit_byok_endpoint: HWND,
+    edit_byok_key: HWND,
+    hist_search_query: String,
+    history_entries: Vec<HistoryEntry>,
+    byok_key_present: bool,
+    byok_status: String,
+    model_dl_status: String,
     models: Vec<DiscoveredModel>,
     mic_devices: Vec<AudioDeviceInfo>,
     model_loaded: Arc<AtomicBool>,
@@ -500,6 +547,10 @@ struct SettingsState {
     reset_armed: bool,
     pc_specs: crate::speccheck::PcSpecs,
     words_edit_rects: [RECT; 3],
+    hist_search_rect: RECT,
+    scratchpad_rect: RECT,
+    byok_endpoint_rect: RECT,
+    byok_key_rect: RECT,
     gdi: GdiCache,
     hits: Vec<HitRect>,
     hover_idx: Option<usize>,
@@ -509,6 +560,15 @@ struct SettingsState {
 impl SettingsState {
     fn is_dirty(&self) -> bool {
         self.draft_cfg != self.saved_cfg || self.rules_dirty
+    }
+
+    fn save_scratchpad_if_changed(&mut self) {
+        let cur = unsafe { read_hwnd_text(self.edit_scratchpad) };
+        if cur != self.scratchpad_saved {
+            if save_rule_text_file("scratchpad.md", &cur).is_ok() {
+                self.scratchpad_saved = cur;
+            }
+        }
     }
 
     fn mark_rules_dirty(&mut self) {
@@ -522,6 +582,11 @@ impl SettingsState {
         let v = unsafe { read_hwnd_text(self.edit_vocab) };
         let d = unsafe { read_hwnd_text(self.edit_dict) };
         let s = unsafe { read_hwnd_text(self.edit_snippets) };
+        let ep = unsafe { read_hwnd_text(self.edit_byok_endpoint) };
+        if !ep.trim().is_empty() {
+            self.draft_cfg.byok_endpoint = ep.trim().to_string();
+        }
+        self.save_scratchpad_if_changed();
 
         if v != self.vocab_saved {
             save_rule_text_file("vocab.txt", &v)?;
@@ -556,6 +621,52 @@ impl SettingsState {
 
 static PENDING_APPLIED_CONFIG: std::sync::Mutex<Option<AppConfig>> = std::sync::Mutex::new(None);
 static PENDING_JFK_RESULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static PENDING_SCRATCHPAD_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn common_char_prefix(a: &str, b: &str) -> usize {
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(ca, cb)| ca == cb)
+        .count()
+}
+
+pub fn is_scratchpad_target(target_hwnd: HWND) -> bool {
+    let sh = SETTINGS_HWND.load(Ordering::Acquire);
+    if sh == 0 || unsafe { IsWindow(sh) } == 0 {
+        return false;
+    }
+    with_settings(|st| {
+        st.tab == Tab::Scratchpad
+            && (target_hwnd == sh || target_hwnd == st.edit_scratchpad)
+    })
+    .unwrap_or(false)
+}
+
+pub fn post_scratchpad_live_text(text: String) {
+    let hwnd = SETTINGS_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+    if let Ok(mut g) = PENDING_SCRATCHPAD_TEXT.lock() {
+        *g = Some(text);
+    }
+    unsafe {
+        PostMessageW(hwnd, WM_SETTINGS_SCRATCHPAD_LIVE, 0, 0);
+    }
+}
+
+pub fn post_scratchpad_final_text(text: String) {
+    let hwnd = SETTINGS_HWND.load(Ordering::Acquire);
+    if hwnd == 0 {
+        return;
+    }
+    if let Ok(mut g) = PENDING_SCRATCHPAD_TEXT.lock() {
+        *g = Some(text);
+    }
+    unsafe {
+        PostMessageW(hwnd, WM_SETTINGS_SCRATCHPAD_FINAL, 0, 0);
+    }
+}
 
 pub fn take_pending_applied_config() -> Option<AppConfig> {
     PENDING_APPLIED_CONFIG.lock().ok().and_then(|mut g| g.take())
@@ -571,6 +682,15 @@ pub fn post_jfk_result_to_settings(msg: String) {
     }
     unsafe {
         PostMessageW(hwnd, WM_SETTINGS_JFK_RESULT, 0, 0);
+    }
+}
+
+pub fn post_download_update_to_settings() {
+    let hwnd = SETTINGS_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd, WM_SETTINGS_DOWNLOAD_UPDATE, 0, 0);
+        }
     }
 }
 
@@ -706,13 +826,13 @@ pub fn open_or_focus_settings(ctx: SettingsLaunchContext) {
 
         let gdi = GdiCache::new(s);
         let edit_cls = wide("EDIT");
-        let mk_edit = |id: isize, initial: &str| -> HWND {
+        let mk_edit = |id: isize, initial: &str, extra_style: u32| -> HWND {
             let txt = wide(&initial.replace('\n', "\r\n"));
             let eh = CreateWindowExW(
                 0,
                 edit_cls.as_ptr(),
                 txt.as_ptr(),
-                WS_CHILD | WS_VSCROLL | WS_TABSTOP | ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                WS_CHILD | WS_TABSTOP | ES_LEFT | extra_style,
                 0,
                 0,
                 100,
@@ -726,16 +846,26 @@ pub fn open_or_focus_settings(ctx: SettingsLaunchContext) {
             eh
         };
 
+        let multi_style = WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN;
+        let single_style = ES_AUTOHSCROLL;
+
         let vocab_txt = load_rule_text_file("vocab.txt");
         let dict_txt = load_rule_text_file("dictionary.txt");
         let snippets_txt = load_rule_text_file("snippets.txt");
+        let scratch_txt = load_rule_text_file("scratchpad.md");
 
-        let edit_vocab = mk_edit(ID_EDIT_VOCAB, &vocab_txt);
-        let edit_dict = mk_edit(ID_EDIT_DICT, &dict_txt);
-        let edit_snippets = mk_edit(ID_EDIT_SNIPPETS, &snippets_txt);
+        let edit_vocab = mk_edit(ID_EDIT_VOCAB, &vocab_txt, multi_style);
+        let edit_dict = mk_edit(ID_EDIT_DICT, &dict_txt, multi_style);
+        let edit_snippets = mk_edit(ID_EDIT_SNIPPETS, &snippets_txt, multi_style);
+        let edit_hist_search = mk_edit(ID_EDIT_HIST_SEARCH, "", single_style);
+        let edit_scratchpad = mk_edit(ID_EDIT_SCRATCHPAD, &scratch_txt, multi_style);
+        let edit_byok_endpoint = mk_edit(ID_EDIT_BYOK_ENDPOINT, &ctx.config.byok_endpoint, single_style);
+        let edit_byok_key = mk_edit(ID_EDIT_BYOK_KEY, "", single_style | ES_PASSWORD as u32);
 
         let models = discover_models();
         let mic_devices = enumerate_capture_devices();
+        let history_entries = load_history();
+        let byok_key_present = has_byok_api_key();
 
         SETTINGS_STATE.with(|cell| {
             *cell.borrow_mut() = Some(SettingsState {
@@ -750,9 +880,24 @@ pub fn open_or_focus_settings(ctx: SettingsLaunchContext) {
                 vocab_saved: vocab_txt,
                 dict_saved: dict_txt,
                 snippets_saved: snippets_txt,
+                scratchpad_saved: scratch_txt,
+                scratchpad_base_text: String::new(),
+                scratchpad_target_text: String::new(),
+                scratchpad_revealed_chars: 0,
+                scratchpad_type_started: std::time::Instant::now(),
+                scratchpad_typing_live: false,
                 edit_vocab,
                 edit_dict,
                 edit_snippets,
+                edit_hist_search,
+                edit_scratchpad,
+                edit_byok_endpoint,
+                edit_byok_key,
+                hist_search_query: String::new(),
+                history_entries,
+                byok_key_present,
+                byok_status: String::new(),
+                model_dl_status: String::new(),
                 models,
                 mic_devices,
                 model_loaded: ctx.model_loaded,
@@ -768,6 +913,10 @@ pub fn open_or_focus_settings(ctx: SettingsLaunchContext) {
                 reset_armed: false,
                 pc_specs: crate::speccheck::PcSpecs::collect(),
                 words_edit_rects: [RECT::default(); 3],
+                hist_search_rect: RECT::default(),
+                scratchpad_rect: RECT::default(),
+                byok_endpoint_rect: RECT::default(),
+                byok_key_rect: RECT::default(),
                 gdi,
                 hits: Vec::new(),
                 hover_idx: None,
@@ -809,21 +958,29 @@ unsafe fn set_hwnd_text(hwnd: HWND, text: &str) {
 
 #[derive(Clone, Copy)]
 struct EditPlacement {
-    show_words: bool,
+    tab: Tab,
     dpi_scale: f32,
-    edits: [(HWND, RECT); 3],
+    words: [(HWND, RECT); 3],
+    hist_search: (HWND, RECT),
+    scratchpad: (HWND, RECT),
+    byok_endpoint: (HWND, RECT),
+    byok_key: (HWND, RECT),
 }
 
 impl SettingsState {
     fn edit_placement(&self) -> EditPlacement {
         EditPlacement {
-            show_words: self.tab == Tab::WordsRules,
+            tab: self.tab,
             dpi_scale: self.dpi_scale,
-            edits: [
+            words: [
                 (self.edit_vocab, self.words_edit_rects[0]),
                 (self.edit_dict, self.words_edit_rects[1]),
                 (self.edit_snippets, self.words_edit_rects[2]),
             ],
+            hist_search: (self.edit_hist_search, self.hist_search_rect),
+            scratchpad: (self.edit_scratchpad, self.scratchpad_rect),
+            byok_endpoint: (self.edit_byok_endpoint, self.byok_endpoint_rect),
+            byok_key: (self.edit_byok_key, self.byok_key_rect),
         }
     }
 }
@@ -834,40 +991,49 @@ fn sync_edit_children_visibility_raw(p: EditPlacement, rc: &RECT) {
     let s = p.dpi_scale;
     let footer_h = (52.0 * s).round() as i32;
     let content_bottom = rc.bottom - footer_h;
-    let min_visible_h = (18.0 * s).round() as i32;
+    let min_visible_h = (16.0 * s).round() as i32;
 
-    unsafe {
-        if !p.show_words {
-            for (eh, _) in p.edits {
-                if eh != 0 {
-                    ShowWindow(eh, SW_HIDE);
-                }
-            }
+    let place_one = |eh: HWND, r: RECT, active: bool| unsafe {
+        if eh == 0 {
             return;
         }
-
-        for (eh, r) in p.edits {
-            if eh == 0 {
-                continue;
-            }
-            let top = r.top.max(0);
-            let bottom = r.bottom.min(content_bottom - 1);
-            if bottom - top < min_visible_h || r.right <= r.left {
-                ShowWindow(eh, SW_HIDE);
-            } else {
-                SetWindowPos(
-                    eh,
-                    0,
-                    r.left,
-                    top,
-                    r.right - r.left,
-                    bottom - top,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-                ShowWindow(eh, SW_SHOW);
-            }
+        if !active || r.right <= r.left {
+            ShowWindow(eh, SW_HIDE);
+            return;
         }
+        let top = r.top.max(0);
+        let bottom = r.bottom.min(content_bottom - 1);
+        if bottom - top < min_visible_h {
+            ShowWindow(eh, SW_HIDE);
+        } else {
+            SetWindowPos(
+                eh,
+                0,
+                r.left,
+                top,
+                r.right - r.left,
+                bottom - top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            ShowWindow(eh, SW_SHOW);
+        }
+    };
+
+    for (eh, r) in p.words {
+        place_one(eh, r, p.tab == Tab::WordsRules);
     }
+    place_one(p.hist_search.0, p.hist_search.1, p.tab == Tab::History);
+    place_one(p.scratchpad.0, p.scratchpad.1, p.tab == Tab::Scratchpad);
+    place_one(
+        p.byok_endpoint.0,
+        p.byok_endpoint.1,
+        p.tab == Tab::ControlsSafety,
+    );
+    place_one(
+        p.byok_key.0,
+        p.byok_key.1,
+        p.tab == Tab::ControlsSafety,
+    );
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -904,11 +1070,30 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as isize;
             let code = ((wparam >> 16) & 0xFFFF) as u32;
-            if code == 0x0300 && matches!(id, ID_EDIT_VOCAB | ID_EDIT_DICT | ID_EDIT_SNIPPETS) {
-                with_settings(|st| {
-                    st.mark_rules_dirty();
-                });
-                InvalidateRect(hwnd, null(), 0);
+            if code == 0x0300 {
+                if matches!(id, ID_EDIT_VOCAB | ID_EDIT_DICT | ID_EDIT_SNIPPETS) {
+                    with_settings(|st| {
+                        st.mark_rules_dirty();
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                } else if id == ID_EDIT_HIST_SEARCH {
+                    let q = read_hwnd_text(
+                        with_settings(|st| st.edit_hist_search).unwrap_or(0),
+                    );
+                    with_settings(|st| {
+                        st.hist_search_query = q;
+                        st.scroll_y = 0;
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                } else if id == ID_EDIT_BYOK_ENDPOINT {
+                    let ep = read_hwnd_text(
+                        with_settings(|st| st.edit_byok_endpoint).unwrap_or(0),
+                    );
+                    with_settings(|st| {
+                        st.draft_cfg.byok_endpoint = ep.trim().to_string();
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                }
             }
             0
         }
@@ -934,6 +1119,115 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.reset_armed = false;
                 });
                 InvalidateRect(hwnd, null(), 0);
+            } else if wparam == TIMER_SCRATCHPAD_TYPE {
+                let tick = with_settings(|st| {
+                    let total = st.scratchpad_target_text.chars().count();
+                    let still_typing = st.scratchpad_revealed_chars < total;
+                    if still_typing {
+                        let remaining = total - st.scratchpad_revealed_chars;
+                        let step = if remaining > 16 {
+                            3
+                        } else if remaining > 6 {
+                            2
+                        } else {
+                            1
+                        };
+                        st.scratchpad_revealed_chars =
+                            (st.scratchpad_revealed_chars + step).min(total);
+                    }
+                    let done = !st.scratchpad_typing_live && st.scratchpad_revealed_chars >= total;
+                    let mut rendered = st.scratchpad_base_text.clone();
+                    let revealed: String = st
+                        .scratchpad_target_text
+                        .chars()
+                        .take(st.scratchpad_revealed_chars)
+                        .collect();
+                    rendered.push_str(&revealed);
+                    if !done {
+                        let blink_on =
+                            (st.scratchpad_type_started.elapsed().as_millis() / 360) % 2 == 0;
+                        if blink_on || st.scratchpad_revealed_chars < total {
+                            rendered.push('_');
+                        }
+                    }
+                    (st.edit_scratchpad, rendered, done)
+                });
+
+                if let Some((eh, rendered, done)) = tick {
+                    set_hwnd_text(eh, &rendered);
+                    let len = rendered.encode_utf16().count();
+                    SendMessageW(eh, 0x00B1, len, len as isize); // EM_SETSEL
+                    SendMessageW(eh, 0x00B7, 0, 0); // EM_SCROLLCARET
+                    if done {
+                        KillTimer(hwnd, TIMER_SCRATCHPAD_TYPE);
+                        with_settings(|st| {
+                            st.scratchpad_base_text.clear();
+                            st.scratchpad_target_text.clear();
+                            st.scratchpad_revealed_chars = 0;
+                            st.save_scratchpad_if_changed();
+                        });
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                } else {
+                    KillTimer(hwnd, TIMER_SCRATCHPAD_TYPE);
+                }
+            }
+            0
+        }
+        WM_SETTINGS_SCRATCHPAD_LIVE => {
+            if let Some(txt) = PENDING_SCRATCHPAD_TEXT.lock().ok().and_then(|mut g| g.take()) {
+                with_settings(|st| {
+                    if !st.scratchpad_typing_live && st.scratchpad_target_text.is_empty() {
+                        let cur = unsafe { read_hwnd_text(st.edit_scratchpad) };
+                        let sep = if cur.trim().is_empty() || cur.ends_with('\n') {
+                            ""
+                        } else {
+                            "\n"
+                        };
+                        st.scratchpad_base_text = format!("{cur}{sep}");
+                        st.scratchpad_revealed_chars = 0;
+                        st.scratchpad_type_started = std::time::Instant::now();
+                    } else {
+                        let prefix = common_char_prefix(&st.scratchpad_target_text, &txt);
+                        st.scratchpad_revealed_chars = st.scratchpad_revealed_chars.min(prefix);
+                    }
+                    st.scratchpad_typing_live = true;
+                    st.scratchpad_target_text = txt;
+                });
+                SetTimer(hwnd, TIMER_SCRATCHPAD_TYPE, 14, null());
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_SETTINGS_SCRATCHPAD_FINAL => {
+            if let Some(txt) = PENDING_SCRATCHPAD_TEXT.lock().ok().and_then(|mut g| g.take()) {
+                let is_empty_flush = txt.is_empty();
+                with_settings(|st| {
+                    if is_empty_flush {
+                        st.scratchpad_typing_live = false;
+                        if st.scratchpad_target_text.is_empty() {
+                            return;
+                        }
+                    } else if !st.scratchpad_typing_live && st.scratchpad_target_text.is_empty() {
+                        let cur = unsafe { read_hwnd_text(st.edit_scratchpad) };
+                        let sep = if cur.trim().is_empty() || cur.ends_with('\n') {
+                            ""
+                        } else {
+                            "\n"
+                        };
+                        st.scratchpad_base_text = format!("{cur}{sep}");
+                        st.scratchpad_revealed_chars = 0;
+                        st.scratchpad_type_started = std::time::Instant::now();
+                        st.scratchpad_target_text = txt;
+                    } else {
+                        let prefix = common_char_prefix(&st.scratchpad_target_text, &txt);
+                        st.scratchpad_revealed_chars = st.scratchpad_revealed_chars.min(prefix);
+                        st.scratchpad_target_text = txt;
+                    }
+                    st.scratchpad_typing_live = false;
+                });
+                SetTimer(hwnd, TIMER_SCRATCHPAD_TYPE, 14, null());
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -944,6 +1238,15 @@ unsafe extern "system" fn settings_wnd_proc(
                 });
                 InvalidateRect(hwnd, null(), 0);
             }
+            0
+        }
+        WM_SETTINGS_DOWNLOAD_UPDATE => {
+            with_settings(|st| {
+                if matches!(current_download_state(), DownloadState::Completed(_)) {
+                    st.models = discover_models();
+                }
+            });
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_MOUSEWHEEL => {
@@ -1059,6 +1362,7 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_CLOSE => {
+            with_settings(|st| st.save_scratchpad_if_changed());
             let dirty = with_settings(|st| st.is_dirty()).unwrap_or(false);
             if dirty {
                 let msg_w = wide("You have unsaved configuration changes.\n\nSave changes before closing?");
@@ -1243,6 +1547,10 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
 
     let mut pending_specs: Option<(String, bool, bool)> = None;
     let mut pending_clear_edits: Option<[HWND; 3]> = None;
+    let mut pending_clear_scratch: Option<HWND> = None;
+    let mut pending_copy_scratch: Option<HWND> = None;
+    let mut pending_save_byok_key: Option<HWND> = None;
+    let mut pending_refresh_dl = false;
 
     with_settings(|st| {
         if !matches!(act, HitAction::ResetDefaultsClick) {
@@ -1251,7 +1559,13 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
         match act {
             HitAction::SelectTab(t) => {
                 if st.tab != t {
+                    if st.tab == Tab::Scratchpad {
+                        st.save_scratchpad_if_changed();
+                    }
                     st.tab = t;
+                    if t == Tab::History {
+                        st.history_entries = load_history();
+                    }
                     st.scroll_y = 0;
                     st.hover_idx = None;
                     st.reset_armed = false;
@@ -1261,8 +1575,28 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
                 }
             }
             HitAction::SetRamTier(v) => st.draft_cfg.ram_tier = v.to_string(),
-            HitAction::SetEngine(v) => st.draft_cfg.engine = v.to_string(),
-            HitAction::SetLanguage(v) => st.draft_cfg.language = v.to_string(),
+            HitAction::SelectModel(id) => {
+                st.draft_cfg.model = id;
+            }
+            HitAction::DownloadModel(id) => {
+                if start_model_download(id, st.hud_hwnd, crate::WM_DOWNLOAD_UPDATE) {
+                    st.model_dl_status = format!("Starting download for {id}...");
+                } else {
+                    st.model_dl_status = "A download is already in progress".to_string();
+                }
+                pending_refresh_dl = true;
+            }
+            HitAction::CancelDownload => {
+                cancel_active_download();
+                st.model_dl_status = "Cancelling download...".to_string();
+            }
+            HitAction::DeleteModel(id) => match delete_installed_model(id) {
+                Ok(()) => {
+                    st.models = discover_models();
+                    st.model_dl_status = format!("Deleted {id} from AppData\\Crabb\\models");
+                }
+                Err(e) => st.model_dl_status = e,
+            },
             HitAction::SetIdleUnload(v) => st.draft_cfg.idle_unload_secs = v,
             HitAction::ToggleWarmMic => st.draft_cfg.warm_mic = !st.draft_cfg.warm_mic,
             HitAction::StepHoldPause(delta) => {
@@ -1280,8 +1614,13 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
                 }
             }
             HitAction::SetPttKey(k) => st.draft_cfg.ptt_key = k.to_string(),
+            HitAction::SetRawPttKey(k) => st.draft_cfg.raw_ptt_key = k.to_string(),
+            HitAction::ToggleDoubleTapLock => {
+                st.draft_cfg.double_tap_lock = !st.draft_cfg.double_tap_lock
+            }
             HitAction::SetToggleKey(k) => st.draft_cfg.toggle_key = k.to_string(),
             HitAction::SetPasteKey(k) => st.draft_cfg.paste_again_key = k.to_string(),
+            HitAction::SetEditModeKey(k) => st.draft_cfg.edit_mode_key = k.to_string(),
             HitAction::ToggleLockFocus => st.draft_cfg.lock_focus = !st.draft_cfg.lock_focus,
             HitAction::ToggleHudVisible => st.draft_cfg.hud_visible = !st.draft_cfg.hud_visible,
             HitAction::ToggleLivePreview => {
@@ -1292,15 +1631,82 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
             HitAction::ToggleStartWithWindows => {
                 st.draft_cfg.start_with_windows = !st.draft_cfg.start_with_windows
             }
+            HitAction::ToggleByokEnabled => st.draft_cfg.byok_enabled = !st.draft_cfg.byok_enabled,
+            HitAction::SaveByokKey => {
+                pending_save_byok_key = Some(st.edit_byok_key);
+            }
+            HitAction::ClearByokKey => {
+                let _ = delete_byok_api_key();
+                st.byok_key_present = false;
+                st.byok_status = "API key removed from Windows Credential Manager".to_string();
+            }
             HitAction::ToggleStripFillers => st.draft_cfg.strip_fillers = !st.draft_cfg.strip_fillers,
             HitAction::ToggleCollapseStutters => {
                 st.draft_cfg.collapse_stutters = !st.draft_cfg.collapse_stutters
             }
             HitAction::ToggleStripTags => st.draft_cfg.strip_tags = !st.draft_cfg.strip_tags,
+            HitAction::ToggleSpokenPunctuation => {
+                st.draft_cfg.spoken_punctuation = !st.draft_cfg.spoken_punctuation
+            }
             HitAction::OpenCrabbFolder => {
                 if let Some(dir) = crabb_data_dir() {
                     let _ = std::fs::create_dir_all(&dir);
                     open_shell_folder(&dir.to_string_lossy());
+                }
+            }
+            HitAction::RefreshHistory => {
+                st.history_entries = load_history();
+            }
+            HitAction::ClearHistory => {
+                let _ = clear_history();
+                st.history_entries.clear();
+            }
+            HitAction::CopyHistoryEntry(idx) => {
+                let filtered = filter_history(&st.history_entries, &st.hist_search_query);
+                if let Some(entry) = filtered.get(idx) {
+                    let _ = injector::copy_text(&entry.text);
+                }
+            }
+            HitAction::CopyScratchpad => {
+                pending_copy_scratch = Some(st.edit_scratchpad);
+            }
+            HitAction::ClearScratchpad => {
+                st.scratchpad_base_text.clear();
+                st.scratchpad_target_text.clear();
+                st.scratchpad_revealed_chars = 0;
+                st.scratchpad_typing_live = false;
+                unsafe {
+                    KillTimer(hwnd, TIMER_SCRATCHPAD_TYPE);
+                }
+                pending_clear_scratch = Some(st.edit_scratchpad);
+                st.scratchpad_saved.clear();
+                let _ = save_rule_text_file("scratchpad.md", "");
+            }
+            HitAction::InsertLastToScratchpad => {
+                let latest = load_history()
+                    .into_iter()
+                    .rev()
+                    .find(|e| !e.text.trim().is_empty())
+                    .map(|e| e.text);
+                if let Some(txt) = latest {
+                    let cur = if st.scratchpad_target_text.is_empty() {
+                        unsafe { read_hwnd_text(st.edit_scratchpad) }
+                    } else {
+                        format!("{}{}", st.scratchpad_base_text, st.scratchpad_target_text)
+                    };
+                    let sep = if cur.trim().is_empty() || cur.ends_with('\n') {
+                        ""
+                    } else {
+                        "\n"
+                    };
+                    st.scratchpad_base_text = format!("{cur}{sep}");
+                    st.scratchpad_target_text = txt;
+                    st.scratchpad_revealed_chars = 0;
+                    st.scratchpad_typing_live = false;
+                    st.scratchpad_type_started = std::time::Instant::now();
+                    unsafe {
+                        SetTimer(hwnd, TIMER_SCRATCHPAD_TYPE, 14, null());
+                    }
                 }
             }
             HitAction::ToggleDiagEnabled => st.draft_cfg.diag_enabled = !st.draft_cfg.diag_enabled,
@@ -1359,6 +1765,29 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
         }
     });
 
+    if let Some(eh) = pending_save_byok_key {
+        let key = unsafe { read_hwnd_text(eh) };
+        let res = save_byok_api_key(&key);
+        unsafe { set_hwnd_text(eh, ""); }
+        with_settings(|st| match res {
+            Ok(()) => {
+                st.byok_key_present = has_byok_api_key();
+                st.byok_status = if st.byok_key_present {
+                    "Key stored securely in Windows Credential Manager".to_string()
+                } else {
+                    "Key cleared".to_string()
+                };
+            }
+            Err(e) => st.byok_status = e,
+        });
+    }
+    if let Some(eh) = pending_copy_scratch {
+        let txt = unsafe { read_hwnd_text(eh) };
+        let _ = injector::copy_text(&txt);
+    }
+    if let Some(eh) = pending_clear_scratch {
+        unsafe { set_hwnd_text(eh, ""); }
+    }
     if let Some([ev, ed, es]) = pending_clear_edits {
         unsafe {
             set_hwnd_text(ev, "");
@@ -1369,6 +1798,7 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
     if let Some((model, loaded, vad)) = pending_specs {
         crate::speccheck::show_specs_dialog(hwnd, &model, loaded, vad);
     }
+    let _ = pending_refresh_dl;
 }
 
 fn open_shell_folder(path: &str) {
@@ -1583,10 +2013,12 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
         (Tab::AudioVad, "audio & vad"),
         (Tab::ControlsSafety, "controls & safety"),
         (Tab::WordsRules, "words & rules"),
+        (Tab::History, "history"),
+        (Tab::Scratchpad, "scratchpad"),
         (Tab::Diagnostics, "diagnostics"),
     ];
     for (i, (tab, label)) in tabs.iter().enumerate() {
-        let y = sc(80.0) + (i as i32) * sc(38.0);
+        let y = sc(76.0) + (i as i32) * sc(34.0);
         let item_rc = RECT {
             left: sc(10.0),
             top: y,
@@ -2080,36 +2512,53 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
             let sys_ram_gb = (total_physical_ram_mb() as f64 / 1024.0).max(0.1);
             draw_section_hdr(
                 "ENGINE & RAM",
-                &format!("System RAM: {sys_ram_gb:.1} GB · Idle baseline ~26 MB + Silero VAD"),
+                &format!("System RAM: {sys_ram_gb:.1} GB · Idle baseline ~26-45 MB + Silero VAD"),
                 &mut y,
             );
             draw_ledger_keys(
                 &mut hits,
                 "RAM PROFILE",
-                "Memory budget & auto-model tier",
+                "Low tier prefers Moonshine Tiny (<250 MB) when installed",
                 st.draft_cfg.overrides.ram_tier,
                 false,
                 &[
                     ("Auto", HitAction::SetRamTier("auto"), st.draft_cfg.ram_tier == "auto"),
-                    ("Low (~200 MB)", HitAction::SetRamTier("low"), st.draft_cfg.ram_tier == "low"),
-                    ("Pro (Fast)", HitAction::SetRamTier("pro"), st.draft_cfg.ram_tier == "pro"),
+                    ("Low (<250 MB)", HitAction::SetRamTier("low"), st.draft_cfg.ram_tier == "low"),
+                    ("Pro (Small)", HitAction::SetRamTier("pro"), st.draft_cfg.ram_tier == "pro"),
                 ],
                 &mut y,
             );
-            draw_ledger_keys(
-                &mut hits,
-                "ASR BACKEND",
-                "Built-in: Moonshine v2 Small INT8",
-                st.draft_cfg.overrides.engine,
-                false,
-                &[
-                    ("Auto", HitAction::SetEngine("auto"), st.draft_cfg.engine == "auto"),
-                    ("Moonshine", HitAction::SetEngine("moonshine"), st.draft_cfg.engine == "moonshine"),
-                    ("Parakeet", HitAction::SetEngine("parakeet"), st.draft_cfg.engine == "parakeet"),
-                    ("Whisper", HitAction::SetEngine("whisper"), st.draft_cfg.engine == "whisper"),
-                ],
-                &mut y,
-            );
+
+            // Clean backend & language info row (no dead Whisper/Parakeet buttons)
+            let info_h = sc(44.0);
+            if y + info_h > content_top && y < content_bottom {
+                let lbl_y = y + sc(6.0);
+                draw_txt(
+                    hdc,
+                    st.gdi.font_label,
+                    CLR_INK,
+                    "ASR RUNTIME",
+                    RECT { left: cx, top: lbl_y, right: cx + sc(160.0), bottom: lbl_y + sc(18.0) },
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                draw_txt(
+                    hdc,
+                    st.gdi.font_small,
+                    CLR_INK_MUTED,
+                    "Moonshine v2 INT8 ONNX (5-graph streaming CPU)",
+                    RECT { left: cx, top: lbl_y + sc(18.0), right: cx + cw - sc(90.0), bottom: lbl_y + sc(35.0) },
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                let st_rc = RECT {
+                    left: cx + cw - sc(74.0),
+                    top: y + sc(11.0),
+                    right: cx + cw,
+                    bottom: y + sc(31.0),
+                };
+                draw_ink_stamp(hdc, &st.gdi, st_rc, "EN ONLY", CLR_RIBBON_RED, st.gdi.br_ribbon_red);
+                draw_hairline(y + info_h);
+            }
+            y += info_h + sc(4.0);
 
             let (model_short, model_sub) = if st.draft_cfg.model.eq_ignore_ascii_case("auto") {
                 let res_name = resolved_model_name(&st.draft_cfg, &st.models);
@@ -2130,7 +2579,7 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
             };
             draw_dropdown_row(
                 &mut hits,
-                "MODEL",
+                "ACTIVE MODEL",
                 &model_sub,
                 &model_short,
                 st.draft_cfg.overrides.model,
@@ -2138,31 +2587,10 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 &mut y,
             );
 
-            let en_only = is_en_only_resolved(&st.draft_cfg, &st.models);
-            draw_ledger_keys(
-                &mut hits,
-                "LANGUAGE",
-                if en_only {
-                    "Fixed English model (Whisper enables multilingual)"
-                } else {
-                    "Whisper spoken language hint"
-                },
-                st.draft_cfg.overrides.language,
-                en_only,
-                &[
-                    ("en", HitAction::SetLanguage("en"), st.draft_cfg.language == "en"),
-                    ("auto", HitAction::SetLanguage("auto"), st.draft_cfg.language == "auto"),
-                    ("hi", HitAction::SetLanguage("hi"), st.draft_cfg.language == "hi"),
-                    ("es", HitAction::SetLanguage("es"), st.draft_cfg.language == "es"),
-                    ("fr", HitAction::SetLanguage("fr"), st.draft_cfg.language == "fr"),
-                ],
-                &mut y,
-            );
-
             draw_ledger_keys(
                 &mut hits,
                 "IDLE AUTO-UNLOAD",
-                "Drops ASR weights back to ~26 MB",
+                "Drops ASR weights back to ~26-45 MB",
                 st.draft_cfg.overrides.idle_unload_secs,
                 false,
                 &[
@@ -2174,6 +2602,163 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 ],
                 &mut y,
             );
+
+            // Zero-Crate HTTPS Model Manager (WinHTTP + BCrypt SHA-256)
+            y += sc(6.0);
+            draw_section_hdr(
+                "MODEL MANAGER",
+                "Resumable Hugging Face WinHTTP download + BCrypt SHA-256 verification",
+                &mut y,
+            );
+            let dl_state = current_download_state();
+            let resolved_active = resolved_model_name(&st.draft_cfg, &st.models);
+            for entry in MODEL_CATALOG {
+                let installed = is_model_installed(entry.id);
+                let is_active = resolved_active.eq_ignore_ascii_case(entry.id)
+                    && !st.draft_cfg.model.eq_ignore_ascii_case("auto");
+                let is_dl_this = matches!(&dl_state, DownloadState::Downloading { model_id, .. } if model_id == entry.id);
+                let row_h = sc(52.0);
+                if y + row_h > content_top && y < content_bottom {
+                    let lbl_y = y + sc(6.0);
+                    let btn_w = sc(88.0);
+                    let btn_h = sc(25.0);
+                    let btn_rc = RECT {
+                        left: cx + cw - btn_w,
+                        top: y + (row_h - btn_h) / 2,
+                        right: cx + cw,
+                        bottom: y + (row_h + btn_h) / 2,
+                    };
+                    let use_w = sc(68.0);
+                    let use_rc = RECT {
+                        left: btn_rc.left - sc(6.0) - use_w,
+                        top: btn_rc.top,
+                        right: btn_rc.left - sc(6.0),
+                        bottom: btn_rc.bottom,
+                    };
+                    let text_right = if installed && !is_dl_this {
+                        use_rc.left - sc(10.0)
+                    } else {
+                        btn_rc.left - sc(10.0)
+                    };
+                    draw_txt(
+                        hdc,
+                        st.gdi.font_label,
+                        CLR_INK,
+                        entry.display_name,
+                        RECT { left: cx, top: lbl_y, right: text_right, bottom: lbl_y + sc(18.0) },
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let sub_txt = match &dl_state {
+                        DownloadState::Downloading { model_id, file_name, file_idx, total_files, bytes_done, bytes_total } if model_id == entry.id => {
+                            if *bytes_total > 0 {
+                                let pct = (*bytes_done * 100 / (*bytes_total).max(1)).min(100);
+                                format!("Downloading {file_name} ({file_idx}/{total_files}) · {pct}%")
+                            } else {
+                                format!("Downloading {file_name} ({file_idx}/{total_files})...")
+                            }
+                        }
+                        _ if installed => format!("Installed · ~{} MB disk · ~{} MB RAM", entry.approx_mb, entry.est_ram_mb),
+                        _ => format!("Not installed · ~{} MB download · ~{} MB RAM", entry.approx_mb, entry.est_ram_mb),
+                    };
+                    draw_txt(
+                        hdc,
+                        st.gdi.font_small,
+                        if installed { CLR_STAMP_GREEN } else { CLR_INK_MUTED },
+                        &sub_txt,
+                        RECT { left: cx, top: lbl_y + sc(18.0), right: text_right, bottom: lbl_y + sc(36.0) },
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+
+                    if is_dl_this {
+                        draw_keycap(hdc, &st.gdi, btn_rc, "CANCEL", KeycapStyle::DirtyRed, is_hovered(hits.len()), s);
+                        if btn_rc.bottom <= content_bottom && btn_rc.top >= content_top {
+                            hits.push(HitRect { rect: btn_rc, action: HitAction::CancelDownload, disabled: false });
+                        }
+                    } else if installed {
+                        if is_active {
+                            draw_ink_stamp(hdc, &st.gdi, use_rc, "ACTIVE", CLR_STAMP_GREEN, st.gdi.br_stamp_green);
+                        } else {
+                            draw_keycap(hdc, &st.gdi, use_rc, "USE", KeycapStyle::Selected, is_hovered(hits.len()), s);
+                            if use_rc.bottom <= content_bottom && use_rc.top >= content_top {
+                                hits.push(HitRect { rect: use_rc, action: HitAction::SelectModel(entry.id.to_string()), disabled: false });
+                            }
+                        }
+                        draw_keycap(hdc, &st.gdi, btn_rc, "DELETE", KeycapStyle::Normal, is_hovered(hits.len()), s);
+                        if btn_rc.bottom <= content_bottom && btn_rc.top >= content_top {
+                            hits.push(HitRect { rect: btn_rc, action: HitAction::DeleteModel(entry.id), disabled: false });
+                        }
+                    } else {
+                        draw_keycap(hdc, &st.gdi, btn_rc, "DOWNLOAD", KeycapStyle::Selected, is_hovered(hits.len()), s);
+                        if btn_rc.bottom <= content_bottom && btn_rc.top >= content_top {
+                            hits.push(HitRect { rect: btn_rc, action: HitAction::DownloadModel(entry.id), disabled: false });
+                        }
+                    }
+                    draw_hairline(y + row_h);
+                }
+                y += row_h + sc(4.0);
+            }
+            for extra in &st.models {
+                if MODEL_CATALOG.iter().any(|c| c.id.eq_ignore_ascii_case(&extra.name)) {
+                    continue;
+                }
+                let is_active = resolved_active.eq_ignore_ascii_case(&extra.name)
+                    && !st.draft_cfg.model.eq_ignore_ascii_case("auto");
+                let row_h = sc(52.0);
+                if y + row_h > content_top && y < content_bottom {
+                    let lbl_y = y + sc(6.0);
+                    let use_w = sc(88.0);
+                    let btn_h = sc(25.0);
+                    let use_rc = RECT {
+                        left: cx + cw - use_w,
+                        top: y + (row_h - btn_h) / 2,
+                        right: cx + cw,
+                        bottom: y + (row_h + btn_h) / 2,
+                    };
+                    draw_txt(
+                        hdc,
+                        st.gdi.font_label,
+                        CLR_INK,
+                        &extra.name,
+                        RECT { left: cx, top: lbl_y, right: use_rc.left - sc(10.0), bottom: lbl_y + sc(18.0) },
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let sub_txt = format!("Local asset · {:.0} MB disk · ~{} MB RAM", extra.disk_mb, extra.est_ram_mb);
+                    draw_txt(
+                        hdc,
+                        st.gdi.font_small,
+                        CLR_STAMP_GREEN,
+                        &sub_txt,
+                        RECT { left: cx, top: lbl_y + sc(18.0), right: use_rc.left - sc(10.0), bottom: lbl_y + sc(36.0) },
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    if is_active {
+                        draw_ink_stamp(hdc, &st.gdi, use_rc, "ACTIVE", CLR_STAMP_GREEN, st.gdi.br_stamp_green);
+                    } else {
+                        draw_keycap(hdc, &st.gdi, use_rc, "USE", KeycapStyle::Selected, is_hovered(hits.len()), s);
+                        if use_rc.bottom <= content_bottom && use_rc.top >= content_top {
+                            hits.push(HitRect { rect: use_rc, action: HitAction::SelectModel(extra.name.clone()), disabled: false });
+                        }
+                    }
+                    draw_hairline(y + row_h);
+                }
+                y += row_h + sc(4.0);
+            }
+            let dl_note = match &dl_state {
+                DownloadState::Completed(id) => format!("Downloaded {id} successfully"),
+                DownloadState::Failed(err) => err.clone(),
+                _ => st.model_dl_status.clone(),
+            };
+            if !dl_note.is_empty() && y + sc(22.0) > content_top && y < content_bottom {
+                draw_txt(
+                    hdc,
+                    st.gdi.font_small,
+                    CLR_METER_AMBER,
+                    &dl_note,
+                    RECT { left: cx, top: y, right: cx + cw, bottom: y + sc(20.0) },
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                y += sc(22.0);
+            }
         }
         Tab::AudioVad => {
             draw_section_hdr(
@@ -2418,7 +3003,7 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
             draw_ledger_keys(
                 &mut hits,
                 "HOLD-TO-TALK KEY",
-                "Cancel is always Esc",
+                "Polished dictation · Cancel is always Esc",
                 st.draft_cfg.overrides.ptt_key,
                 false,
                 &[
@@ -2426,6 +3011,28 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                     ("RightCtrl", HitAction::SetPttKey("RightCtrl"), st.draft_cfg.ptt_key == "RightCtrl"),
                     ("F9", HitAction::SetPttKey("F9"), st.draft_cfg.ptt_key == "F9"),
                 ],
+                &mut y,
+            );
+            draw_ledger_keys(
+                &mut hits,
+                "RAW / VERBATIM KEY",
+                "Preserves exact spoken words without filler/punctuation rules",
+                st.draft_cfg.overrides.raw_ptt_key,
+                false,
+                &[
+                    ("RightCtrl", HitAction::SetRawPttKey("RightCtrl"), st.draft_cfg.raw_ptt_key == "RightCtrl"),
+                    ("F9", HitAction::SetRawPttKey("F9"), st.draft_cfg.raw_ptt_key == "F9"),
+                    ("Off", HitAction::SetRawPttKey("Off"), st.draft_cfg.raw_ptt_key.eq_ignore_ascii_case("off")),
+                ],
+                &mut y,
+            );
+            draw_toggle_row(
+                &mut hits,
+                "DOUBLE-TAP LOCK (260 ms)",
+                "Double-tap Hold-to-Talk quickly to latch into hands-free mode",
+                st.draft_cfg.double_tap_lock,
+                st.draft_cfg.overrides.double_tap_lock,
+                HitAction::ToggleDoubleTapLock,
                 &mut y,
             );
             draw_ledger_keys(
@@ -2449,6 +3056,18 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 &[
                     ("Ctrl+Alt+V", HitAction::SetPasteKey("Ctrl+Alt+V"), st.draft_cfg.paste_again_key == "Ctrl+Alt+V"),
                     ("F10", HitAction::SetPasteKey("F10"), st.draft_cfg.paste_again_key == "F10"),
+                ],
+                &mut y,
+            );
+            draw_ledger_keys(
+                &mut hits,
+                "EDIT MODE KEY",
+                "Highlight text -> trigger -> speak rewrite command",
+                st.draft_cfg.overrides.edit_mode_key,
+                false,
+                &[
+                    ("Ctrl+Alt+E", HitAction::SetEditModeKey("Ctrl+Alt+E"), st.draft_cfg.edit_mode_key == "Ctrl+Alt+E"),
+                    ("F9", HitAction::SetEditModeKey("F9"), st.draft_cfg.edit_mode_key == "F9"),
                 ],
                 &mut y,
             );
@@ -2515,6 +3134,117 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 HitAction::ToggleStartWithWindows,
                 &mut y,
             );
+
+            // Opt-in BYOK Edit Mode + Windows Credential Manager
+            y += sc(6.0);
+            draw_section_hdr(
+                "EDIT MODE BYOK (OPT-IN)",
+                "Off by default — API key stored solely in Windows Credential Manager",
+                &mut y,
+            );
+            draw_toggle_row(
+                &mut hits,
+                "BYOK CLOUD REWRITE",
+                "When ON, Edit Mode calls your OpenAI-compatible endpoint (3 s timeout)",
+                st.draft_cfg.byok_enabled,
+                st.draft_cfg.overrides.byok_enabled,
+                HitAction::ToggleByokEnabled,
+                &mut y,
+            );
+
+            let ep_h = sc(44.0);
+            if y + ep_h > content_top && y < content_bottom {
+                draw_txt(
+                    hdc,
+                    st.gdi.font_label,
+                    CLR_INK,
+                    "ENDPOINT URL",
+                    RECT { left: cx, top: y + sc(2.0), right: cx + cw, bottom: y + sc(18.0) },
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                let box_rc = RECT { left: cx, top: y + sc(20.0), right: cx + cw, bottom: y + sc(42.0) };
+                FillRect(hdc, &box_rc, st.gdi.br_paper_card);
+                FrameRect(hdc, &box_rc, st.gdi.br_ink);
+                st.byok_endpoint_rect = RECT {
+                    left: box_rc.left + sc(4.0),
+                    top: box_rc.top + sc(2.0),
+                    right: box_rc.right - sc(4.0),
+                    bottom: box_rc.bottom - sc(2.0),
+                };
+            }
+            y += ep_h + sc(6.0);
+
+            let key_row_h = sc(48.0);
+            if y + key_row_h > content_top && y < content_bottom {
+                let status_lbl = if st.byok_key_present {
+                    "API KEY (CREDENTIAL STORED)"
+                } else {
+                    "API KEY (NONE STORED)"
+                };
+                draw_txt(
+                    hdc,
+                    st.gdi.font_label,
+                    if st.byok_key_present { CLR_STAMP_GREEN } else { CLR_INK },
+                    status_lbl,
+                    RECT { left: cx, top: y + sc(2.0), right: cx + cw, bottom: y + sc(18.0) },
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                let clear_w = sc(64.0);
+                let save_w = sc(78.0);
+                let gap = sc(6.0);
+                let clear_rc = RECT {
+                    left: cx + cw - clear_w,
+                    top: y + sc(20.0),
+                    right: cx + cw,
+                    bottom: y + sc(44.0),
+                };
+                let save_rc = RECT {
+                    left: clear_rc.left - gap - save_w,
+                    top: y + sc(20.0),
+                    right: clear_rc.left - gap,
+                    bottom: y + sc(44.0),
+                };
+                let box_rc = RECT {
+                    left: cx,
+                    top: y + sc(20.0),
+                    right: save_rc.left - gap,
+                    bottom: y + sc(44.0),
+                };
+                FillRect(hdc, &box_rc, st.gdi.br_paper_card);
+                FrameRect(hdc, &box_rc, st.gdi.br_ink);
+                st.byok_key_rect = RECT {
+                    left: box_rc.left + sc(4.0),
+                    top: box_rc.top + sc(2.0),
+                    right: box_rc.right - sc(4.0),
+                    bottom: box_rc.bottom - sc(2.0),
+                };
+                draw_keycap(hdc, &st.gdi, save_rc, "SAVE KEY", KeycapStyle::Selected, is_hovered(hits.len()), s);
+                draw_keycap(
+                    hdc,
+                    &st.gdi,
+                    clear_rc,
+                    "CLEAR",
+                    if st.byok_key_present { KeycapStyle::Normal } else { KeycapStyle::Muted },
+                    is_hovered(hits.len() + 1),
+                    s,
+                );
+                if save_rc.bottom <= content_bottom && save_rc.top >= content_top {
+                    hits.push(HitRect { rect: save_rc, action: HitAction::SaveByokKey, disabled: false });
+                    hits.push(HitRect { rect: clear_rc, action: HitAction::ClearByokKey, disabled: !st.byok_key_present });
+                }
+            }
+            y += key_row_h + sc(4.0);
+            if !st.byok_status.is_empty() && y + sc(20.0) > content_top && y < content_bottom {
+                draw_txt(
+                    hdc,
+                    st.gdi.font_small,
+                    CLR_STAMP_GREEN,
+                    &st.byok_status,
+                    RECT { left: cx, top: y, right: cx + cw, bottom: y + sc(18.0) },
+                    DT_LEFT | DT_SINGLELINE,
+                );
+                y += sc(20.0);
+            }
         }
         Tab::WordsRules => {
             draw_section_hdr(
@@ -2547,6 +3277,15 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 st.draft_cfg.strip_tags,
                 st.draft_cfg.overrides.strip_tags,
                 HitAction::ToggleStripTags,
+                &mut y,
+            );
+            draw_toggle_row(
+                &mut hits,
+                "SPOKEN PUNCTUATION",
+                "Converts 'new line', 'period', 'comma', 'question mark' deterministically",
+                st.draft_cfg.spoken_punctuation,
+                st.draft_cfg.overrides.spoken_punctuation,
+                HitAction::ToggleSpokenPunctuation,
                 &mut y,
             );
 
@@ -2597,6 +3336,147 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 draw_keycap(hdc, &st.gdi, btn, "OPEN FOLDER", KeycapStyle::Normal, is_hovered(hits.len()), s);
                 if btn.bottom <= content_bottom && btn.top >= content_top {
                     hits.push(HitRect { rect: btn, action: HitAction::OpenCrabbFolder, disabled: false });
+                }
+            }
+            y += btn_h + sc(8.0);
+        }
+        Tab::History => {
+            draw_section_hdr(
+                "DICTATION HISTORY",
+                "Last 500 local transcriptions in AppData\\Crabb\\history.jsonl",
+                &mut y,
+            );
+            let bar_h = sc(28.0);
+            if y + bar_h > content_top && y < content_bottom {
+                let clr_w = sc(76.0);
+                let ref_w = sc(76.0);
+                let gap = sc(6.0);
+                let clr_rc = RECT { left: cx + cw - clr_w, top: y, right: cx + cw, bottom: y + bar_h };
+                let ref_rc = RECT { left: clr_rc.left - gap - ref_w, top: y, right: clr_rc.left - gap, bottom: y + bar_h };
+                let search_box = RECT { left: cx, top: y, right: ref_rc.left - gap, bottom: y + bar_h - sc(2.0) };
+                FillRect(hdc, &search_box, st.gdi.br_paper_card);
+                FrameRect(hdc, &search_box, st.gdi.br_ink);
+                st.hist_search_rect = RECT {
+                    left: search_box.left + sc(4.0),
+                    top: search_box.top + sc(3.0),
+                    right: search_box.right - sc(4.0),
+                    bottom: search_box.bottom - sc(3.0),
+                };
+                draw_keycap(hdc, &st.gdi, ref_rc, "REFRESH", KeycapStyle::Normal, is_hovered(hits.len()), s);
+                draw_keycap(hdc, &st.gdi, clr_rc, "CLEAR", KeycapStyle::Normal, is_hovered(hits.len() + 1), s);
+                if ref_rc.bottom <= content_bottom && ref_rc.top >= content_top {
+                    hits.push(HitRect { rect: ref_rc, action: HitAction::RefreshHistory, disabled: false });
+                    hits.push(HitRect { rect: clr_rc, action: HitAction::ClearHistory, disabled: false });
+                }
+            }
+            y += bar_h + sc(10.0);
+
+            let filtered = filter_history(&st.history_entries, &st.hist_search_query);
+            if filtered.is_empty() {
+                if y + sc(28.0) > content_top && y < content_bottom {
+                    draw_txt(
+                        hdc,
+                        st.gdi.font_body,
+                        CLR_INK_MUTED,
+                        "No history entries yet. Dictate with Right Alt to populate.",
+                        RECT { left: cx, top: y, right: cx + cw, bottom: y + sc(24.0) },
+                        DT_LEFT | DT_SINGLELINE,
+                    );
+                }
+                y += sc(28.0);
+            } else {
+                for (idx, item) in filtered.iter().enumerate() {
+                    let row_h = sc(58.0);
+                    if y + row_h > content_top && y < content_bottom {
+                        let card = RECT { left: cx, top: y, right: cx + cw, bottom: y + row_h - sc(4.0) };
+                        FillRect(hdc, &card, st.gdi.br_paper_card);
+                        FrameRect(hdc, &card, st.gdi.br_hairline);
+
+                        let copy_w = sc(58.0);
+                        let copy_h = sc(24.0);
+                        let copy_rc = RECT {
+                            left: card.right - sc(8.0) - copy_w,
+                            top: card.top + sc(6.0),
+                            right: card.right - sc(8.0),
+                            bottom: card.top + sc(6.0) + copy_h,
+                        };
+                        let meta = format!("{} · {} · {}ms", item.formatted_time(), item.mode, item.asr_ms);
+                        draw_txt(
+                            hdc,
+                            st.gdi.font_stamp,
+                            CLR_INK_MUTED,
+                            &meta,
+                            RECT { left: card.left + sc(8.0), top: card.top + sc(5.0), right: copy_rc.left - sc(8.0), bottom: card.top + sc(21.0) },
+                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        let single_line = item.text.replace('\n', " ↵ ");
+                        draw_txt(
+                            hdc,
+                            st.gdi.font_body,
+                            CLR_INK,
+                            &single_line,
+                            RECT { left: card.left + sc(8.0), top: card.top + sc(24.0), right: copy_rc.left - sc(8.0), bottom: card.bottom - sc(4.0) },
+                            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        draw_keycap(hdc, &st.gdi, copy_rc, "COPY", KeycapStyle::Normal, is_hovered(hits.len()), s);
+                        if copy_rc.bottom <= content_bottom && copy_rc.top >= content_top {
+                            hits.push(HitRect { rect: copy_rc, action: HitAction::CopyHistoryEntry(idx), disabled: false });
+                        }
+                    }
+                    y += row_h;
+                }
+            }
+        }
+        Tab::Scratchpad => {
+            draw_section_hdr(
+                "SCRATCHPAD DESK",
+                "Distraction-free local pad (AppData\\Crabb\\scratchpad.md) — auto-saved",
+                &mut y,
+            );
+            let btn_h = sc(26.0);
+            let pad_bottom = (content_bottom - sc(16.0) - btn_h - sc(8.0)).max(y + sc(120.0));
+            let box_rc = RECT { left: cx, top: y, right: cx + cw, bottom: pad_bottom };
+            if box_rc.bottom > content_top && box_rc.top < content_bottom {
+                FillRect(hdc, &box_rc, st.gdi.br_paper_card);
+                // Vintage typewriter sheet red vertical margin line
+                let margin_x = box_rc.left + sc(18.0);
+                SelectObject(hdc, st.gdi.pen_red);
+                MoveToEx(hdc, margin_x, box_rc.top + 1, null_mut());
+                LineTo(hdc, margin_x, box_rc.bottom - 1);
+                FrameRect(hdc, &box_rc, st.gdi.br_ink);
+                st.scratchpad_rect = RECT {
+                    left: margin_x + sc(8.0),
+                    top: box_rc.top + sc(6.0),
+                    right: box_rc.right - sc(6.0),
+                    bottom: box_rc.bottom - sc(6.0),
+                };
+            }
+            y = pad_bottom + sc(8.0);
+            if y + btn_h > content_top && y < content_bottom {
+                let copy_rc = RECT { left: cx, top: y, right: cx + sc(104.0), bottom: y + btn_h };
+                let clr_rc = RECT { left: copy_rc.right + sc(8.0), top: y, right: copy_rc.right + sc(8.0) + sc(84.0), bottom: y + btn_h };
+                let ins_rc = RECT { left: clr_rc.right + sc(8.0), top: y, right: clr_rc.right + sc(8.0) + sc(124.0), bottom: y + btn_h };
+                draw_keycap(hdc, &st.gdi, copy_rc, "COPY ALL", KeycapStyle::Normal, is_hovered(hits.len()), s);
+                draw_keycap(hdc, &st.gdi, clr_rc, "CLEAR", KeycapStyle::Normal, is_hovered(hits.len() + 1), s);
+                draw_keycap(hdc, &st.gdi, ins_rc, "INSERT LAST", KeycapStyle::Selected, is_hovered(hits.len() + 2), s);
+                let is_animating = !st.scratchpad_target_text.is_empty() || st.scratchpad_typing_live;
+                let pad_status = if is_animating {
+                    "CARRIAGE: TYPING _"
+                } else {
+                    "HOLD RIGHT ALT TO DICTATE HERE"
+                };
+                draw_txt(
+                    hdc,
+                    st.gdi.font_small,
+                    if is_animating { CLR_RIBBON_RED } else { CLR_INK_MUTED },
+                    pad_status,
+                    RECT { left: ins_rc.right + sc(12.0), top: y, right: cx + cw, bottom: y + btn_h },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                if copy_rc.bottom <= content_bottom && copy_rc.top >= content_top {
+                    hits.push(HitRect { rect: copy_rc, action: HitAction::CopyScratchpad, disabled: false });
+                    hits.push(HitRect { rect: clr_rc, action: HitAction::ClearScratchpad, disabled: false });
+                    hits.push(HitRect { rect: ins_rc, action: HitAction::InsertLastToScratchpad, disabled: false });
                 }
             }
             y += btn_h + sc(8.0);

@@ -38,8 +38,12 @@ pub struct EnvOverrides {
     pub hold_pause_ms: bool,
     pub toggle_pause_ms: bool,
     pub ptt_key: bool,
+    pub raw_ptt_key: bool,
     pub toggle_key: bool,
     pub paste_again_key: bool,
+    pub edit_mode_key: bool,
+    pub double_tap_lock: bool,
+    pub double_tap_window_ms: bool,
     pub lock_focus: bool,
     pub hud_visible: bool,
     pub show_live_preview: bool,
@@ -49,7 +53,11 @@ pub struct EnvOverrides {
     pub strip_fillers: bool,
     pub collapse_stutters: bool,
     pub strip_tags: bool,
+    pub spoken_punctuation: bool,
     pub diag_enabled: bool,
+    pub byok_enabled: bool,
+    pub byok_endpoint: bool,
+    pub byok_model: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -69,8 +77,12 @@ pub struct AppConfig {
 
     // [controls]
     pub ptt_key: String,
+    pub raw_ptt_key: String,
     pub toggle_key: String,
     pub paste_again_key: String,
+    pub edit_mode_key: String,
+    pub double_tap_lock: bool,
+    pub double_tap_window_ms: u32,
     pub lock_focus: bool,
     pub hud_visible: bool,
     pub show_live_preview: bool,
@@ -82,9 +94,15 @@ pub struct AppConfig {
     pub strip_fillers: bool,
     pub collapse_stutters: bool,
     pub strip_tags: bool,
+    pub spoken_punctuation: bool,
 
     // [diag]
     pub diag_enabled: bool,
+
+    // [byok]
+    pub byok_enabled: bool,
+    pub byok_endpoint: String,
+    pub byok_model: String,
 
     pub overrides: EnvOverrides,
 }
@@ -103,8 +121,12 @@ impl AppConfig {
             hold_pause_ms: 1600,
             toggle_pause_ms: 1080,
             ptt_key: "RightAlt".to_string(),
+            raw_ptt_key: "RightCtrl".to_string(),
             toggle_key: "Ctrl+Shift+Space".to_string(),
             paste_again_key: "Ctrl+Alt+V".to_string(),
+            edit_mode_key: "Ctrl+Alt+E".to_string(),
+            double_tap_lock: true,
+            double_tap_window_ms: 260,
             lock_focus: false,
             hud_visible: true,
             show_live_preview: true,
@@ -114,7 +136,11 @@ impl AppConfig {
             strip_fillers: true,
             collapse_stutters: true,
             strip_tags: true,
+            spoken_punctuation: true,
             diag_enabled: false,
+            byok_enabled: false,
+            byok_endpoint: "https://api.openai.com/v1/chat/completions".to_string(),
+            byok_model: "gpt-4o-mini".to_string(),
             overrides: EnvOverrides::default(),
         }
     }
@@ -227,8 +253,20 @@ impl AppConfig {
                     }
                 }
                 ("controls", "ptt_key") => self.ptt_key = val.to_string(),
+                ("controls", "raw_ptt_key") => self.raw_ptt_key = val.to_string(),
                 ("controls", "toggle_key") => self.toggle_key = val.to_string(),
                 ("controls", "paste_again_key") => self.paste_again_key = val.to_string(),
+                ("controls", "edit_mode_key") => self.edit_mode_key = val.to_string(),
+                ("controls", "double_tap_lock") => {
+                    if let Some(b) = parse_bool(val) {
+                        self.double_tap_lock = b;
+                    }
+                }
+                ("controls", "double_tap_window_ms") => {
+                    if let Ok(n) = val.parse::<u32>() {
+                        self.double_tap_window_ms = n.clamp(120, 600);
+                    }
+                }
                 ("controls", "lock_focus") => {
                     if let Some(b) = parse_bool(val) {
                         self.lock_focus = b;
@@ -274,11 +312,23 @@ impl AppConfig {
                         self.strip_tags = b;
                     }
                 }
+                ("cleanup", "spoken_punctuation") => {
+                    if let Some(b) = parse_bool(val) {
+                        self.spoken_punctuation = b;
+                    }
+                }
                 ("diag", "enabled") => {
                     if let Some(b) = parse_bool(val) {
                         self.diag_enabled = b;
                     }
                 }
+                ("byok", "enabled") => {
+                    if let Some(b) = parse_bool(val) {
+                        self.byok_enabled = b;
+                    }
+                }
+                ("byok", "endpoint") => self.byok_endpoint = val.to_string(),
+                ("byok", "model") => self.byok_model = val.to_string(),
                 _ => {}
             }
         }
@@ -354,6 +404,13 @@ impl AppConfig {
                 self.overrides.ptt_key = true;
             }
         }
+        if let Some(v) = env_fn("CRABB_RAW_PTT_KEY") {
+            let t = v.trim();
+            if !t.is_empty() {
+                self.raw_ptt_key = t.to_string();
+                self.overrides.raw_ptt_key = true;
+            }
+        }
         if let Some(v) = env_fn("CRABB_TOGGLE_KEY") {
             let t = v.trim();
             if !t.is_empty() {
@@ -366,6 +423,25 @@ impl AppConfig {
             if !t.is_empty() {
                 self.paste_again_key = t.to_string();
                 self.overrides.paste_again_key = true;
+            }
+        }
+        if let Some(v) = env_fn("CRABB_EDIT_MODE_KEY") {
+            let t = v.trim();
+            if !t.is_empty() {
+                self.edit_mode_key = t.to_string();
+                self.overrides.edit_mode_key = true;
+            }
+        }
+        if let Some(v) = env_fn("CRABB_DOUBLE_TAP_LOCK") {
+            if let Some(b) = parse_bool(&v) {
+                self.double_tap_lock = b;
+                self.overrides.double_tap_lock = true;
+            }
+        }
+        if let Some(v) = env_fn("CRABB_DOUBLE_TAP_WINDOW_MS") {
+            if let Ok(n) = v.trim().parse::<u32>() {
+                self.double_tap_window_ms = n.clamp(120, 600);
+                self.overrides.double_tap_window_ms = true;
             }
         }
         if let Some(v) = env_fn("CRABB_LOCK_FOCUS") {
@@ -422,10 +498,36 @@ impl AppConfig {
                 self.overrides.strip_tags = true;
             }
         }
+        if let Some(v) = env_fn("CRABB_SPOKEN_PUNCTUATION") {
+            if let Some(b) = parse_bool(&v) {
+                self.spoken_punctuation = b;
+                self.overrides.spoken_punctuation = true;
+            }
+        }
         if let Some(v) = env_fn("CRABB_DIAG") {
             if let Some(b) = parse_bool(&v) {
                 self.diag_enabled = b;
                 self.overrides.diag_enabled = true;
+            }
+        }
+        if let Some(v) = env_fn("CRABB_BYOK_ENABLED") {
+            if let Some(b) = parse_bool(&v) {
+                self.byok_enabled = b;
+                self.overrides.byok_enabled = true;
+            }
+        }
+        if let Some(v) = env_fn("CRABB_BYOK_ENDPOINT") {
+            let t = v.trim();
+            if !t.is_empty() {
+                self.byok_endpoint = t.to_string();
+                self.overrides.byok_endpoint = true;
+            }
+        }
+        if let Some(v) = env_fn("CRABB_BYOK_MODEL") {
+            let t = v.trim();
+            if !t.is_empty() {
+                self.byok_model = t.to_string();
+                self.overrides.byok_model = true;
             }
         }
     }
@@ -446,8 +548,12 @@ impl AppConfig {
              toggle_pause_ms = {}\n\n\
              [controls]\n\
              ptt_key = {}\n\
+             raw_ptt_key = {}\n\
              toggle_key = {}\n\
              paste_again_key = {}\n\
+             edit_mode_key = {}\n\
+             double_tap_lock = {}\n\
+             double_tap_window_ms = {}\n\
              lock_focus = {}\n\
              hud_visible = {}\n\
              show_live_preview = {}\n\
@@ -457,9 +563,14 @@ impl AppConfig {
              [cleanup]\n\
              strip_fillers = {}\n\
              collapse_stutters = {}\n\
-             strip_tags = {}\n\n\
+             strip_tags = {}\n\
+             spoken_punctuation = {}\n\n\
              [diag]\n\
-             enabled = {}\n",
+             enabled = {}\n\n\
+             [byok]\n\
+             enabled = {}\n\
+             endpoint = {}\n\
+             model = {}\n",
             self.ram_tier,
             self.engine,
             self.model,
@@ -470,8 +581,12 @@ impl AppConfig {
             self.hold_pause_ms,
             self.toggle_pause_ms,
             self.ptt_key,
+            self.raw_ptt_key,
             self.toggle_key,
             self.paste_again_key,
+            self.edit_mode_key,
+            self.double_tap_lock,
+            self.double_tap_window_ms,
             self.lock_focus,
             self.hud_visible,
             self.show_live_preview,
@@ -481,7 +596,11 @@ impl AppConfig {
             self.strip_fillers,
             self.collapse_stutters,
             self.strip_tags,
+            self.spoken_punctuation,
             self.diag_enabled,
+            self.byok_enabled,
+            self.byok_endpoint,
+            self.byok_model,
         )
     }
 
@@ -607,18 +726,27 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
         if !dir.is_dir() {
             continue;
         }
-        // Check Moonshine v2 Small directory
-        let ms_dir = dir.join("moonshine-v2-small");
-        if ms_dir.join("encoder_int8.onnx").is_file() && seen.insert("moonshine-v2-small".to_string()) {
-            let bytes = dir_size_bytes(&ms_dir);
-            out.push(DiscoveredModel {
-                name: "moonshine-v2-small".to_string(),
-                path: ms_dir,
-                disk_mb: bytes as f64 / (1024.0 * 1024.0),
-                est_ram_mb: 340,
-            });
+        // Check Moonshine v2 Tiny, Small, and Medium directories
+        for (folder, est_ram_mb) in [
+            ("moonshine-v2-tiny", 165u32),
+            ("moonshine-v2-small", 340u32),
+            ("moonshine-v2-medium", 460u32),
+        ] {
+            let ms_dir = dir.join(folder);
+            if ms_dir.join("encoder_int8.onnx").is_file()
+                && ms_dir.join("frontend.onnx").is_file()
+                && seen.insert(folder.to_string())
+            {
+                let bytes = dir_size_bytes(&ms_dir);
+                out.push(DiscoveredModel {
+                    name: folder.to_string(),
+                    path: ms_dir,
+                    disk_mb: bytes as f64 / (1024.0 * 1024.0),
+                    est_ram_mb,
+                });
+            }
         }
-        // Scan .bin files
+        // Scan .bin files (skipping whisper.cpp dummy test fixtures)
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -633,8 +761,14 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                     continue;
                 };
                 let key = fname.to_ascii_lowercase();
+                if key.starts_with("for-tests-") {
+                    continue;
+                }
+                let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if bytes < 2 * 1024 * 1024 {
+                    continue;
+                }
                 if seen.insert(key) {
-                    let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     let disk_mb = bytes as f64 / (1024.0 * 1024.0);
                     let est_ram_mb = if fname.contains("parakeet") {
                         430
@@ -664,6 +798,7 @@ pub fn select_auto_model(tier: EffectiveRamTier, models: &[DiscoveredModel]) -> 
     match tier {
         EffectiveRamTier::Low => {
             for candidate in [
+                "moonshine-v2-tiny",
                 "ggml-base.en-q5_1.bin",
                 "ggml-tiny.en-q8_0.bin",
                 "ggml-base-q5_1.bin",
@@ -680,7 +815,11 @@ pub fn select_auto_model(tier: EffectiveRamTier, models: &[DiscoveredModel]) -> 
                 .map(|m| m.name.clone())
         }
         EffectiveRamTier::Pro => {
-            for candidate in ["parakeet-tdt-0.6b-v3-q4_k.bin", "moonshine-v2-small"] {
+            for candidate in [
+                "parakeet-tdt-0.6b-v3-q4_k.bin",
+                "moonshine-v2-small",
+                "moonshine-v2-tiny",
+            ] {
                 if let Some(found) = find_named(candidate) {
                     return Some(found);
                 }

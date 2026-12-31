@@ -8,8 +8,8 @@ use crate::win32::{
     GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, OpenClipboard, SendInput, SetClipboardData,
     Sleep, CF_UNICODETEXT, CLSID_CUI_AUTOMATION, CLSCTX_ALL, COINIT_MULTITHREADED, ES_PASSWORD,
     GMEM_MOVEABLE, GUITHREADINFO, GWL_STYLE, HWND, IID_IUI_AUTOMATION, INPUT, INPUT_KEYBOARD,
-    INPUT_UNION, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_CONTROL, VK_MENU, VK_SHIFT,
-    VK_V,
+    INPUT_UNION, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VK_C, VK_CONTROL, VK_MENU,
+    VK_SHIFT, VK_V,
 };
 
 pub enum InjectOutcome {
@@ -185,6 +185,87 @@ pub fn paste_via_clipboard_with_delay(text: &str, restore_ms: u32) -> Result<(),
 
 pub fn copy_text(text: &str) -> Result<(), String> {
     write_clipboard_text(text)
+}
+
+/// Captures the currently highlighted text in the active window via Ctrl+C without destroying
+/// the user's prior clipboard (returns `(selected_text, previous_clipboard)`).
+pub fn capture_selection_via_clipboard() -> Option<(String, Option<String>)> {
+    wait_for_modifiers_released(550);
+    let previous = read_clipboard_text();
+    let _ = write_clipboard_text("");
+    send_ctrl_key(VK_C);
+    unsafe {
+        Sleep(70);
+    }
+    let selected = read_clipboard_text().unwrap_or_default();
+    if selected.trim().is_empty() {
+        if let Some(prev) = previous {
+            let _ = write_clipboard_text(&prev);
+        }
+        return None;
+    }
+    Some((selected, previous))
+}
+
+pub fn replace_selection_preserving_clipboard(
+    text: &str,
+    expected_hwnd: HWND,
+    previous_clipboard: Option<String>,
+    restore_ms: u32,
+) -> Result<InjectOutcome, String> {
+    if is_focused_password_field() {
+        if let Some(prev) = previous_clipboard {
+            let _ = write_clipboard_text(&prev);
+        }
+        return Ok(InjectOutcome::BlockedPassword);
+    }
+    let current = unsafe { GetForegroundWindow() };
+    if expected_hwnd != 0 && current != 0 && current != expected_hwnd {
+        if let Some(prev) = previous_clipboard {
+            let _ = write_clipboard_text(&prev);
+        }
+        return Ok(InjectOutcome::FocusChanged);
+    }
+    wait_for_modifiers_released(550);
+    write_clipboard_text(text)?;
+    send_ctrl_v();
+    let delay = restore_ms.clamp(50, 5000);
+    thread::spawn(move || unsafe {
+        Sleep(delay);
+        if let Some(prev) = previous_clipboard {
+            let _ = write_clipboard_text(&prev);
+        }
+    });
+    Ok(InjectOutcome::Injected)
+}
+
+fn send_ctrl_key(vk: u16) {
+    let key = |vk_code: u16, flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        u: INPUT_UNION {
+            ki: KEYBDINPUT {
+                wVk: vk_code,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        key(VK_CONTROL, 0),
+        key(vk, 0),
+        key(vk, KEYEVENTF_KEYUP),
+        key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    unsafe {
+        let _ = null::<c_void>();
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
 }
 
 fn send_unicode_text(text: &str) -> bool {

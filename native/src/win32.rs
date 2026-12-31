@@ -393,6 +393,8 @@ pub const VK_SHIFT: u16 = 0x10;
 pub const VK_CONTROL: u16 = 0x11;
 pub const VK_MENU: u16 = 0x12;
 pub const VK_SPACE: u32 = 0x20;
+pub const VK_C: u16 = 0x43;
+pub const VK_E: u32 = 0x45;
 pub const VK_V: u16 = 0x56;
 pub const GWL_STYLE: i32 = -16;
 pub const ES_PASSWORD: i32 = 0x0020;
@@ -878,8 +880,141 @@ extern "system" {
     ) -> isize;
 }
 
+#[repr(C)]
+pub struct CREDENTIALW {
+    pub Flags: DWORD,
+    pub Type: DWORD,
+    pub TargetName: *mut u16,
+    pub Comment: *mut u16,
+    pub LastWritten: [u32; 2],
+    pub CredentialBlobSize: DWORD,
+    pub CredentialBlob: *mut u8,
+    pub Persist: DWORD,
+    pub AttributeCount: DWORD,
+    pub Attributes: *mut c_void,
+    pub TargetAlias: *mut u16,
+    pub UserName: *mut u16,
+}
+
+pub const CRED_TYPE_GENERIC: DWORD = 1;
+pub const CRED_PERSIST_LOCAL_MACHINE: DWORD = 2;
+
+pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: DWORD = 0;
+pub const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
+pub const WINHTTP_QUERY_CONTENT_LENGTH: DWORD = 5;
+pub const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
+pub const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
+pub const WINHTTP_ADDREQ_FLAG_ADD: DWORD = 0x2000_0000;
+pub const WINHTTP_ADDREQ_FLAG_REPLACE: DWORD = 0x8000_0000;
+
+#[link(name = "winhttp")]
+extern "system" {
+    pub fn WinHttpOpen(
+        pszAgentW: *const u16,
+        dwAccessType: DWORD,
+        pszProxyW: *const u16,
+        pszProxyBypassW: *const u16,
+        dwFlags: DWORD,
+    ) -> *mut c_void;
+    pub fn WinHttpConnect(
+        hSession: *mut c_void,
+        pswzServerName: *const u16,
+        nServerPort: u16,
+        dwReserved: DWORD,
+    ) -> *mut c_void;
+    pub fn WinHttpOpenRequest(
+        hConnect: *mut c_void,
+        pwszVerb: *const u16,
+        pwszObjectName: *const u16,
+        pwszVersion: *const u16,
+        pwszReferrer: *const u16,
+        ppwszAcceptTypes: *const *const u16,
+        dwFlags: DWORD,
+    ) -> *mut c_void;
+    pub fn WinHttpAddRequestHeaders(
+        hRequest: *mut c_void,
+        lpszHeaders: *const u16,
+        dwHeadersLength: DWORD,
+        dwModifiers: DWORD,
+    ) -> BOOL;
+    pub fn WinHttpSetTimeouts(
+        hInternet: *mut c_void,
+        nResolveTimeout: i32,
+        nConnectTimeout: i32,
+        nSendTimeout: i32,
+        nReceiveTimeout: i32,
+    ) -> BOOL;
+    pub fn WinHttpSendRequest(
+        hRequest: *mut c_void,
+        lpszHeaders: *const u16,
+        dwHeadersLength: DWORD,
+        lpOptional: *mut c_void,
+        dwOptionalLength: DWORD,
+        dwTotalLength: DWORD,
+        dwContext: usize,
+    ) -> BOOL;
+    pub fn WinHttpReceiveResponse(hRequest: *mut c_void, lpReserved: *mut c_void) -> BOOL;
+    pub fn WinHttpQueryHeaders(
+        hRequest: *mut c_void,
+        dwInfoLevel: DWORD,
+        pwszName: *const u16,
+        lpBuffer: *mut c_void,
+        lpdwBufferLength: *mut DWORD,
+        lpdwIndex: *mut DWORD,
+    ) -> BOOL;
+    pub fn WinHttpReadData(
+        hRequest: *mut c_void,
+        lpBuffer: *mut c_void,
+        dwNumberOfBytesToRead: DWORD,
+        lpdwNumberOfBytesRead: *mut DWORD,
+    ) -> BOOL;
+    pub fn WinHttpCloseHandle(hInternet: *mut c_void) -> BOOL;
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    pub fn BCryptOpenAlgorithmProvider(
+        phAlgorithm: *mut *mut c_void,
+        pszAlgId: *const u16,
+        pszImplementation: *const u16,
+        dwFlags: DWORD,
+    ) -> i32;
+    pub fn BCryptCloseAlgorithmProvider(hAlgorithm: *mut c_void, dwFlags: DWORD) -> i32;
+    pub fn BCryptCreateHash(
+        hAlgorithm: *mut c_void,
+        phHash: *mut *mut c_void,
+        pbHashObject: *mut u8,
+        cbHashObject: DWORD,
+        pbSecret: *mut u8,
+        cbSecret: DWORD,
+        dwFlags: DWORD,
+    ) -> i32;
+    pub fn BCryptHashData(
+        hHash: *mut c_void,
+        pbInput: *mut u8,
+        cbInput: DWORD,
+        dwFlags: DWORD,
+    ) -> i32;
+    pub fn BCryptFinishHash(
+        hHash: *mut c_void,
+        pbOutput: *mut u8,
+        cbOutput: DWORD,
+        dwFlags: DWORD,
+    ) -> i32;
+    pub fn BCryptDestroyHash(hHash: *mut c_void) -> i32;
+}
+
 #[link(name = "advapi32")]
 extern "system" {
+    pub fn CredWriteW(Credential: *const CREDENTIALW, Flags: DWORD) -> BOOL;
+    pub fn CredReadW(
+        TargetName: *const u16,
+        Type: DWORD,
+        Flags: DWORD,
+        Credential: *mut *mut CREDENTIALW,
+    ) -> BOOL;
+    pub fn CredDeleteW(TargetName: *const u16, Type: DWORD, Flags: DWORD) -> BOOL;
+    pub fn CredFree(Buffer: *mut c_void);
     pub fn RegOpenKeyExW(
         hKey: isize,
         lpSubKey: *const u16,

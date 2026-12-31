@@ -2,6 +2,22 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DictationMode {
+    #[default]
+    Polished,
+    Raw,
+}
+
+impl DictationMode {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Polished => "CLEAN",
+            Self::Raw => "RAW",
+        }
+    }
+}
+
 /// Shared cancellation & active-utterance guard across threads.
 pub struct AbortFlags {
     pub cancel_utterance: AtomicBool,
@@ -64,11 +80,13 @@ pub enum TranscriptEvent {
     Partial {
         utterance_id: u64,
         text: String,
+        mode: DictationMode,
     },
     Final {
         utterance_id: u64,
         text: String,
         latency_ms: u32,
+        mode: DictationMode,
     },
     Error {
         utterance_id: u64,
