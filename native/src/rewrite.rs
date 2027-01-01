@@ -1,18 +1,15 @@
 #![allow(dead_code)]
 
 use std::ffi::c_void;
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 
 use crate::cleanup::RulePostProcessor;
-use crate::downloader::parse_https_url;
+use crate::config::{json_escape, json_unescape_quoted};
+use crate::downloader::WinHttpRequest;
 use crate::pipeline::PostProcessor;
 use crate::win32::{
-    wide, CredDeleteW, CredFree, CredReadW, CredWriteW, WinHttpAddRequestHeaders,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
-    CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, DWORD,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    wide, CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
+    CRED_TYPE_GENERIC, DWORD,
 };
 
 const BYOK_CRED_TARGET: &str = "Crabb_BYOK_ApiKey";
@@ -137,22 +134,6 @@ pub fn rewrite_locally(selected_text: &str, instruction: &str) -> String {
     trimmed.to_string()
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 pub fn extract_openai_chat_content(json: &str) -> Option<String> {
     let choices_idx = json.find("\"choices\"")?;
     let rest = &json[choices_idx..];
@@ -164,45 +145,7 @@ pub fn extract_openai_chat_content(json: &str) -> Option<String> {
     if bytes.first().copied() != Some(b'"') {
         return None;
     }
-    let mut pos = 1usize;
-    let mut out = String::new();
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        pos += 1;
-        if b == b'"' {
-            return Some(out);
-        }
-        if b == b'\\' && pos < bytes.len() {
-            let esc = bytes[pos];
-            pos += 1;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'/' => out.push('/'),
-                other => out.push(other as char),
-            }
-        } else {
-            let start = pos - 1;
-            let width = if b < 0x80 {
-                1
-            } else if b & 0xE0 == 0xC0 {
-                2
-            } else if b & 0xF0 == 0xE0 {
-                3
-            } else {
-                4
-            };
-            let end = (start + width).min(bytes.len());
-            if let Ok(s) = std::str::from_utf8(&bytes[start..end]) {
-                out.push_str(s);
-            }
-            pos = end;
-        }
-    }
-    None
+    json_unescape_quoted(bytes, 1)
 }
 
 /// Applies Edit Mode rewrite: calls opt-in OpenAI-compatible BYOK endpoint (3000 ms timeout)
@@ -234,113 +177,37 @@ fn call_byok_chat(
     model: &str,
     api_key: &str,
 ) -> Result<String, String> {
-    let parsed = parse_https_url(endpoint)?;
     let body = format!(
         "{{\"model\":\"{}\",\"temperature\":0.2,\"max_tokens\":512,\"messages\":[{{\"role\":\"system\",\"content\":\"Rewrite the user text strictly following the instruction. Return ONLY the rewritten text.\"}},{{\"role\":\"user\",\"content\":\"Instruction: {}\\n\\nText:\\n{}\"}}]}}",
         json_escape(model),
         json_escape(instruction),
         json_escape(selected_text),
     );
-    let body_bytes = body.as_bytes();
+    let req = WinHttpRequest::open(endpoint, "POST", 3000)?;
+    req.add_headers(&format!(
+        "Content-Type: application/json\r\nAuthorization: Bearer {api_key}\r\n"
+    ));
+    let status = req.send(body.as_bytes())?;
 
-    unsafe {
-        let agent = wide("Crabb/0.1");
-        let h_sess = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, null(), null(), 0);
-        if h_sess.is_null() {
-            return Err("WinHttpOpen failed".to_string());
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = req.read_chunk(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        let host_w = wide(&parsed.host);
-        let h_conn = WinHttpConnect(h_sess, host_w.as_ptr(), parsed.port, 0);
-        if h_conn.is_null() {
-            WinHttpCloseHandle(h_sess);
-            return Err("WinHttpConnect failed".to_string());
+        resp.extend_from_slice(&buf[..n]);
+        if resp.len() > 262_144 {
+            break;
         }
-        let verb = wide("POST");
-        let path_w = wide(&parsed.path);
-        let flags = if parsed.secure { WINHTTP_FLAG_SECURE } else { 0 };
-        let h_req = WinHttpOpenRequest(h_conn, verb.as_ptr(), path_w.as_ptr(), null(), null(), null(), flags);
-        if h_req.is_null() {
-            WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_sess);
-            return Err("WinHttpOpenRequest failed".to_string());
-        }
-
-        // Strict 3,000 ms timeout per plan
-        WinHttpSetTimeouts(h_req, 3000, 3000, 3000, 3000);
-
-        let headers = wide(&format!(
-            "Content-Type: application/json\r\nAuthorization: Bearer {api_key}\r\n"
-        ));
-        WinHttpAddRequestHeaders(
-            h_req,
-            headers.as_ptr(),
-            u32::MAX,
-            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-        );
-
-        let sent = WinHttpSendRequest(
-            h_req,
-            null(),
-            0,
-            body_bytes.as_ptr() as *mut c_void,
-            body_bytes.len() as DWORD,
-            body_bytes.len() as DWORD,
-            0,
-        );
-        let recvd = if sent != 0 {
-            WinHttpReceiveResponse(h_req, null_mut())
-        } else {
-            0
-        };
-        if recvd == 0 {
-            WinHttpCloseHandle(h_req);
-            WinHttpCloseHandle(h_conn);
-            WinHttpCloseHandle(h_sess);
-            return Err("BYOK request timed out or failed".to_string());
-        }
-
-        let mut status: DWORD = 0;
-        let mut status_sz = std::mem::size_of::<DWORD>() as DWORD;
-        WinHttpQueryHeaders(
-            h_req,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            &mut status as *mut DWORD as *mut c_void,
-            &mut status_sz,
-            null_mut(),
-        );
-
-        let mut resp = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            let mut read_n: DWORD = 0;
-            if WinHttpReadData(
-                h_req,
-                buf.as_mut_ptr() as *mut c_void,
-                buf.len() as DWORD,
-                &mut read_n,
-            ) == 0
-                || read_n == 0
-            {
-                break;
-            }
-            resp.extend_from_slice(&buf[..read_n as usize]);
-            if resp.len() > 262_144 {
-                break;
-            }
-        }
-
-        WinHttpCloseHandle(h_req);
-        WinHttpCloseHandle(h_conn);
-        WinHttpCloseHandle(h_sess);
-
-        if !(200..300).contains(&status) {
-            return Err(format!("BYOK HTTP {status}"));
-        }
-        let resp_str = String::from_utf8_lossy(&resp);
-        extract_openai_chat_content(&resp_str)
-            .ok_or_else(|| "BYOK response missing content".to_string())
     }
+
+    if !(200..300).contains(&status) {
+        return Err(format!("BYOK HTTP {status}"));
+    }
+    let resp_str = String::from_utf8_lossy(&resp);
+    extract_openai_chat_content(&resp_str)
+        .ok_or_else(|| "BYOK response missing content".to_string())
 }
 
 #[cfg(test)]

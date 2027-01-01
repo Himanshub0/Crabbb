@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::audio::{enumerate_capture_devices, AudioDeviceInfo};
 use crate::config::{
-    crabb_data_dir, discover_models, load_rule_text_file, save_rule_text_file,
-    select_auto_model, sync_windows_startup, AppConfig, DiscoveredModel,
+    candidate_roots, crabb_data_dir, discover_models, load_rule_text_file, now_unix_ms,
+    read_tzf_langs, save_rule_text_file, select_auto_model, sync_windows_startup, AppConfig,
+    DiscoveredModel,
 };
 use crate::diag::{clear_diag_dumps, diag_dir_path};
 use crate::downloader::{
@@ -19,8 +19,8 @@ use crate::downloader::{
     start_model_download, DownloadState, MODEL_CATALOG,
 };
 use crate::history::{clear_history, filter_history, load_history, HistoryEntry};
+use crate::hud::common_char_prefix;
 use crate::injector;
-use crate::ort::candidate_roots;
 use crate::rewrite::{delete_byok_api_key, has_byok_api_key, save_byok_api_key};
 use crate::win32::*;
 
@@ -100,6 +100,9 @@ enum HitAction {
     SetRamTier(&'static str),
     OpenModelMenu(RECT),
     SelectModel(String),
+    OpenLanguageMenu(RECT),
+    SelectLanguage(String),
+    SetBeam(usize),
     DownloadModel(&'static str),
     CancelDownload,
     DeleteModel(&'static str),
@@ -138,7 +141,7 @@ enum HitAction {
     ToggleDiagEnabled,
     OpenDiagFolder,
     ClearDiagDumps,
-    OpenPcSpecs,
+    CopyPcSpecs,
     ResetDefaultsClick,
     UnloadNow,
     ApplyChanges,
@@ -623,13 +626,6 @@ static PENDING_APPLIED_CONFIG: std::sync::Mutex<Option<AppConfig>> = std::sync::
 static PENDING_JFK_RESULT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static PENDING_SCRATCHPAD_TEXT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-fn common_char_prefix(a: &str, b: &str) -> usize {
-    a.chars()
-        .zip(b.chars())
-        .take_while(|(ca, cb)| ca == cb)
-        .count()
-}
-
 pub fn is_scratchpad_target(target_hwnd: HWND) -> bool {
     let sh = SETTINGS_HWND.load(Ordering::Acquire);
     if sh == 0 || unsafe { IsWindow(sh) } == 0 {
@@ -704,30 +700,42 @@ fn with_settings<F: FnOnce(&mut SettingsState) -> R, R>(f: F) -> Option<R> {
     SETTINGS_STATE.with(|cell| cell.borrow_mut().as_mut().map(f))
 }
 
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 fn resolved_model_name(cfg: &AppConfig, models: &[DiscoveredModel]) -> String {
     if cfg.model.eq_ignore_ascii_case("auto") {
         select_auto_model(cfg.effective_ram_tier(), models)
-            .unwrap_or_else(|| "moonshine-v2-small".to_string())
+            .unwrap_or_else(|| "en-es-it-pt.tzf".to_string())
     } else {
         cfg.model.clone()
     }
 }
 
-fn is_en_only_resolved(cfg: &AppConfig, models: &[DiscoveredModel]) -> bool {
-    match cfg.engine.trim().to_ascii_lowercase().as_str() {
-        "moonshine" | "parakeet" => true,
-        "whisper" => false,
-        _ => {
-            let m = resolved_model_name(cfg, models).to_ascii_lowercase();
-            m.contains("moonshine") || m.contains("parakeet") || !m.ends_with(".bin")
+fn active_pack_langs(cfg: &AppConfig, models: &[DiscoveredModel]) -> Vec<String> {
+    let target = resolved_model_name(cfg, models);
+    if let Some(m) = models.iter().find(|m| m.name.eq_ignore_ascii_case(&target)) {
+        if !m.langs.is_empty() {
+            return m.langs.clone();
         }
+    }
+    let custom = PathBuf::from(&target);
+    if custom.is_file() {
+        let langs = read_tzf_langs(&custom);
+        if !langs.is_empty() {
+            return langs;
+        }
+    }
+    vec!["en".to_string()]
+}
+
+fn sync_lang_for_active_pack(cfg: &mut AppConfig, models: &[DiscoveredModel]) {
+    let langs = active_pack_langs(cfg, models);
+    if langs.is_empty() {
+        return;
+    }
+    let supported = langs
+        .iter()
+        .any(|c| crate::asr::resolve_pack_language(&[c.as_str()], &cfg.language) == *c && c.split(['-', '_']).next().unwrap_or(c).eq_ignore_ascii_case(cfg.language.split(['-', '_']).next().unwrap_or(&cfg.language)));
+    if !supported {
+        cfg.language = langs[0].clone();
     }
 }
 
@@ -1419,7 +1427,7 @@ unsafe fn show_model_popup_menu(hwnd: HWND, anchor_rc: RECT) {
     let mut items: Vec<String> = Vec::new();
     with_settings(|st| {
         let auto_resolved = select_auto_model(st.draft_cfg.effective_ram_tier(), &st.models)
-            .unwrap_or_else(|| "moonshine-v2-small".to_string());
+            .unwrap_or_else(|| "en-es-it-pt.tzf".to_string());
         let auto_lbl = format!("Auto  ({auto_resolved})");
         let auto_w = wide(&auto_lbl);
         let auto_flags = if st.draft_cfg.model.eq_ignore_ascii_case("auto") {
@@ -1435,7 +1443,12 @@ unsafe fn show_model_popup_menu(hwnd: HWND, anchor_rc: RECT) {
         }
 
         for (idx, m) in st.models.iter().enumerate() {
-            let lbl = format!("{}  ({:.0} MB disk · ~{} MB RAM)", m.name, m.disk_mb, m.est_ram_mb);
+            let langs_tag = if m.langs.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", m.langs.join(", "))
+            };
+            let lbl = format!("{}  ({:.1} MiB disk · ~{} MB RAM){}", m.name, m.disk_mb, m.est_ram_mb, langs_tag);
             let lbl_w = wide(&lbl);
             let flags = if st.draft_cfg.model.eq_ignore_ascii_case(&m.name) {
                 MF_STRING | MF_CHECKED
@@ -1469,6 +1482,54 @@ unsafe fn show_model_popup_menu(hwnd: HWND, anchor_rc: RECT) {
         let chosen = items[cmd - 1].clone();
         with_settings(|st| {
             st.draft_cfg.model = chosen;
+            sync_lang_for_active_pack(&mut st.draft_cfg, &st.models);
+        });
+    }
+}
+
+unsafe fn show_language_popup_menu(hwnd: HWND, anchor_rc: RECT) {
+    let menu = CreatePopupMenu();
+    if menu == 0 {
+        return;
+    }
+
+    let mut items: Vec<String> = Vec::new();
+    with_settings(|st| {
+        let langs = active_pack_langs(&st.draft_cfg, &st.models);
+        for (idx, lang) in langs.iter().enumerate() {
+            let lbl_w = wide(lang);
+            let flags = if st.draft_cfg.language.eq_ignore_ascii_case(lang) {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            AppendMenuW(menu, flags, idx + 1, lbl_w.as_ptr());
+            items.push(lang.clone());
+        }
+    });
+
+    let mut pt = POINT {
+        x: anchor_rc.left,
+        y: anchor_rc.bottom,
+    };
+    ClientToScreen(hwnd, &mut pt);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    ) as usize;
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    if cmd >= 1 && cmd <= items.len() {
+        let chosen = items[cmd - 1].clone();
+        with_settings(|st| {
+            st.draft_cfg.language = chosen;
         });
     }
 }
@@ -1538,6 +1599,10 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
             unsafe { show_model_popup_menu(hwnd, rc); }
             return;
         }
+        HitAction::OpenLanguageMenu(rc) => {
+            unsafe { show_language_popup_menu(hwnd, rc); }
+            return;
+        }
         HitAction::OpenMicMenu(rc) => {
             unsafe { show_mic_popup_menu(hwnd, rc); }
             return;
@@ -1545,7 +1610,6 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
         _ => {}
     }
 
-    let mut pending_specs: Option<(String, bool, bool)> = None;
     let mut pending_clear_edits: Option<[HWND; 3]> = None;
     let mut pending_clear_scratch: Option<HWND> = None;
     let mut pending_copy_scratch: Option<HWND> = None;
@@ -1577,6 +1641,13 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
             HitAction::SetRamTier(v) => st.draft_cfg.ram_tier = v.to_string(),
             HitAction::SelectModel(id) => {
                 st.draft_cfg.model = id;
+                sync_lang_for_active_pack(&mut st.draft_cfg, &st.models);
+            }
+            HitAction::SelectLanguage(lang) => {
+                st.draft_cfg.language = lang;
+            }
+            HitAction::SetBeam(beam) => {
+                st.draft_cfg.beam = if beam <= 1 { 1 } else { beam.clamp(1, 8) };
             }
             HitAction::DownloadModel(id) => {
                 if start_model_download(id, st.hud_hwnd, crate::WM_DOWNLOAD_UPDATE) {
@@ -1720,11 +1791,13 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
                 Ok(n) => st.diag_status = format!("Cleared {n} file(s) from diag/"),
                 Err(e) => st.diag_status = e,
             },
-            HitAction::OpenPcSpecs => {
-                let model = st.draft_cfg.model.clone();
+            HitAction::CopyPcSpecs => {
+                let model = resolved_model_name(&st.draft_cfg, &st.models);
                 let loaded = st.model_loaded.load(Ordering::Acquire);
                 let vad = st.asr_engine_label.contains("VAD") || st.asr_engine_label.contains("Silero");
-                pending_specs = Some((model, loaded, vad));
+                let report = st.pc_specs.format_report(&model, loaded, vad);
+                let _ = injector::copy_text(&report);
+                st.diag_status = "Copied PC specs to clipboard".to_string();
             }
             HitAction::ResetDefaultsClick => {
                 if !st.reset_armed {
@@ -1761,7 +1834,9 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
                     st.apply_feedback = Some((true, format!("SAVE ERR: {e}")));
                 }
             },
-            HitAction::OpenModelMenu(_) | HitAction::OpenMicMenu(_) => {}
+            HitAction::OpenModelMenu(_)
+            | HitAction::OpenLanguageMenu(_)
+            | HitAction::OpenMicMenu(_) => {}
         }
     });
 
@@ -1794,9 +1869,6 @@ fn handle_hit_action(hwnd: HWND, act: HitAction) {
             set_hwnd_text(ed, "");
             set_hwnd_text(es, "");
         }
-    }
-    if let Some((model, loaded, vad)) = pending_specs {
-        crate::speccheck::show_specs_dialog(hwnd, &model, loaded, vad);
     }
     let _ = pending_refresh_dl;
 }
@@ -2512,24 +2584,24 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
             let sys_ram_gb = (total_physical_ram_mb() as f64 / 1024.0).max(0.1);
             draw_section_hdr(
                 "ENGINE & RAM",
-                &format!("System RAM: {sys_ram_gb:.1} GB · Idle baseline ~26-45 MB + Silero VAD"),
+                &format!("System RAM: {sys_ram_gb:.1} GB · Idle target <45 MB · Active peak <250 MB"),
                 &mut y,
             );
             draw_ledger_keys(
                 &mut hits,
                 "RAM PROFILE",
-                "Low tier prefers Moonshine Tiny (<250 MB) when installed",
+                "Controls default idle auto-unload timing (30 s Low / 60 s Pro)",
                 st.draft_cfg.overrides.ram_tier,
                 false,
                 &[
                     ("Auto", HitAction::SetRamTier("auto"), st.draft_cfg.ram_tier == "auto"),
-                    ("Low (<250 MB)", HitAction::SetRamTier("low"), st.draft_cfg.ram_tier == "low"),
-                    ("Pro (Small)", HitAction::SetRamTier("pro"), st.draft_cfg.ram_tier == "pro"),
+                    ("Low (30 s)", HitAction::SetRamTier("low"), st.draft_cfg.ram_tier == "low"),
+                    ("Pro (60 s)", HitAction::SetRamTier("pro"), st.draft_cfg.ram_tier == "pro"),
                 ],
                 &mut y,
             );
 
-            // Clean backend & language info row (no dead Whisper/Parakeet buttons)
+            let pack_langs = active_pack_langs(&st.draft_cfg, &st.models);
             let info_h = sc(44.0);
             if y + info_h > content_top && y < content_bottom {
                 let lbl_y = y + sc(6.0);
@@ -2545,17 +2617,18 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                     hdc,
                     st.gdi.font_small,
                     CLR_INK_MUTED,
-                    "Moonshine v2 INT8 ONNX (5-graph streaming CPU)",
-                    RECT { left: cx, top: lbl_y + sc(18.0), right: cx + cw - sc(90.0), bottom: lbl_y + sc(35.0) },
+                    "Telegram TinyASR INT4 + pure-Rust Silero VAD (zero external DLLs)",
+                    RECT { left: cx, top: lbl_y + sc(18.0), right: cx + cw - sc(115.0), bottom: lbl_y + sc(35.0) },
                     DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
                 );
                 let st_rc = RECT {
-                    left: cx + cw - sc(74.0),
+                    left: cx + cw - sc(104.0),
                     top: y + sc(11.0),
                     right: cx + cw,
                     bottom: y + sc(31.0),
                 };
-                draw_ink_stamp(hdc, &st.gdi, st_rc, "EN ONLY", CLR_RIBBON_RED, st.gdi.br_ribbon_red);
+                let badge = format!("TINYASR · {}L", pack_langs.len().max(1));
+                draw_ink_stamp(hdc, &st.gdi, st_rc, &badge, CLR_STAMP_GREEN, st.gdi.br_stamp_green);
                 draw_hairline(y + info_h);
             }
             y += info_h + sc(4.0);
@@ -2566,20 +2639,20 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                     .models
                     .iter()
                     .find(|m| m.name.eq_ignore_ascii_case(&res_name))
-                    .map(|m| format!("{:.0} MB disk · ~{} MB RAM", m.disk_mb, m.est_ram_mb))
-                    .unwrap_or_else(|| "~202 MB disk · ~340 MB RAM".to_string());
+                    .map(|m| format!("{:.1} MiB disk · ~{} MB RAM · [{}]", m.disk_mb, m.est_ram_mb, m.langs.join(", ")))
+                    .unwrap_or_else(|| "Place any uncompressed .tzf pack in models/".to_string());
                 (format!("Auto ({res_name})"), info)
             } else if let Some(m) = st.models.iter().find(|m| m.name.eq_ignore_ascii_case(&st.draft_cfg.model)) {
                 (
                     m.name.clone(),
-                    format!("{:.0} MB disk · ~{} MB RAM", m.disk_mb, m.est_ram_mb),
+                    format!("{:.1} MiB disk · ~{} MB RAM · [{}]", m.disk_mb, m.est_ram_mb, m.langs.join(", ")),
                 )
             } else {
-                (st.draft_cfg.model.clone(), "Custom / external model path".to_string())
+                (st.draft_cfg.model.clone(), "Custom .tzf model path".to_string())
             };
             draw_dropdown_row(
                 &mut hits,
-                "ACTIVE MODEL",
+                "ACTIVE PACK (.TZF)",
                 &model_sub,
                 &model_short,
                 st.draft_cfg.overrides.model,
@@ -2587,10 +2660,41 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 &mut y,
             );
 
+            let active_lang = crate::asr::resolve_pack_language(
+                &pack_langs.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+                &st.draft_cfg.language,
+            );
+            let lang_sub = format!(
+                "Explicit selection from active pack ({})",
+                pack_langs.join(", ")
+            );
+            draw_dropdown_row(
+                &mut hits,
+                "LANGUAGE",
+                &lang_sub,
+                &active_lang,
+                st.draft_cfg.overrides.language,
+                HitAction::OpenLanguageMenu,
+                &mut y,
+            );
+
+            draw_ledger_keys(
+                &mut hits,
+                "DECODE BEAM",
+                "Full-context pass width (Beam 4 accurate default vs Beam 1 greedy fast)",
+                st.draft_cfg.overrides.beam,
+                false,
+                &[
+                    ("Beam 4 — Accurate", HitAction::SetBeam(4), st.draft_cfg.beam != 1),
+                    ("Beam 1 — Greedy Fast", HitAction::SetBeam(1), st.draft_cfg.beam == 1),
+                ],
+                &mut y,
+            );
+
             draw_ledger_keys(
                 &mut hits,
                 "IDLE AUTO-UNLOAD",
-                "Drops ASR weights back to ~26-45 MB",
+                "Drops TinyASR weights back to <45 MB baseline",
                 st.draft_cfg.overrides.idle_unload_secs,
                 false,
                 &[
@@ -2603,11 +2707,11 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 &mut y,
             );
 
-            // Zero-Crate HTTPS Model Manager (WinHTTP + BCrypt SHA-256)
+            // Zero-Crate HTTPS TinyASR Pack Manager (WinHTTP + pure-Rust gunzip)
             y += sc(6.0);
             draw_section_hdr(
-                "MODEL MANAGER",
-                "Resumable Hugging Face WinHTTP download + BCrypt SHA-256 verification",
+                "TINYASR PACK MANAGER",
+                "Downloads & unpacks .tzf.gz -> .tzf from TelegramMessenger/TinyASR",
                 &mut y,
             );
             let dl_state = current_download_state();
@@ -3293,7 +3397,7 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
             let label_h = sc(18.0);
             let row_gap = sc(10.0);
             for (idx, lbl) in [
-                "VOCAB.TXT",
+                "VOCAB.TXT (live-wired via TinyASR context biasing)",
                 "DICTIONARY.TXT (trigger => replacement)",
                 "SNIPPETS.TXT (trigger => replacement)",
             ]
@@ -3508,7 +3612,7 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
 
                 draw_keycap(hdc, &st.gdi, b1, "OPEN DIAG/", KeycapStyle::Normal, is_hovered(hits.len()), s);
                 draw_keycap(hdc, &st.gdi, b2, "CLEAR DUMPS", KeycapStyle::Normal, is_hovered(hits.len() + 1), s);
-                draw_keycap(hdc, &st.gdi, b3, "PC SPECS...", KeycapStyle::Normal, is_hovered(hits.len() + 2), s);
+                draw_keycap(hdc, &st.gdi, b3, "COPY SPECS", KeycapStyle::Normal, is_hovered(hits.len() + 2), s);
                 let rst_lbl = if st.reset_armed { "CONFIRM RESET?" } else { "RESET DEFAULTS" };
                 draw_keycap(
                     hdc,
@@ -3523,7 +3627,7 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 if b1.bottom <= content_bottom && b1.top >= content_top {
                     hits.push(HitRect { rect: b1, action: HitAction::OpenDiagFolder, disabled: false });
                     hits.push(HitRect { rect: b2, action: HitAction::ClearDiagDumps, disabled: false });
-                    hits.push(HitRect { rect: b3, action: HitAction::OpenPcSpecs, disabled: false });
+                    hits.push(HitRect { rect: b3, action: HitAction::CopyPcSpecs, disabled: false });
                     hits.push(HitRect { rect: b4, action: HitAction::ResetDefaultsClick, disabled: false });
                 }
             }
@@ -3547,7 +3651,7 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                 FillRect(hdc, &card, st.gdi.br_paper_card);
                 FrameRect(hdc, &card, st.gdi.br_ink);
                 let cores = physical_core_count();
-                let threads = cores.saturating_sub(1).clamp(1, 4);
+                let threads = cores.clamp(1, 4);
                 let ram_gb = st.pc_specs.total_ram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let gpu = st
                     .pc_specs
@@ -3556,7 +3660,7 @@ unsafe fn paint_settings(hdc: HDC, client: &RECT, st: &mut SettingsState) {
                     .map(|g| g.name.as_str())
                     .unwrap_or("Unavailable");
                 let info = format!(
-                    "OS:  {} {} ({})\nCPU: {} ({}c / {}t · ORT intra_op: {})\nRAM: {:.1} GB total · WASAPI Mix: {}\nGPU: {}",
+                    "OS:  {} {} ({})\nCPU: {} ({}c / {}t · TinyASR threads: {})\nRAM: {:.1} GB total · WASAPI Mix: {}\nGPU: {}",
                     st.pc_specs.os_name,
                     st.pc_specs.os_display_version,
                     st.pc_specs.arch,

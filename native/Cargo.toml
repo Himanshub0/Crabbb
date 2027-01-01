@@ -5,6 +5,7 @@ edition = "2021"
 description = "100% native Windows local voice-to-text HUD prototype"
 
 [dependencies]
+tinyasr = { path = "../vendor/tinyasr" }
 
 [profile.release]
 opt-level = 3

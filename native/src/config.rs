@@ -1,9 +1,10 @@
 #![allow(dead_code)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::win32::{
     total_physical_ram_mb, wide, GetModuleFileNameW, MoveFileExW, RegCloseKey, RegDeleteValueW,
@@ -29,9 +30,9 @@ impl EffectiveRamTier {
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct EnvOverrides {
     pub ram_tier: bool,
-    pub engine: bool,
     pub model: bool,
     pub language: bool,
+    pub beam: bool,
     pub idle_unload_secs: bool,
     pub mic_device: bool,
     pub warm_mic: bool,
@@ -64,9 +65,9 @@ pub struct EnvOverrides {
 pub struct AppConfig {
     // [engine]
     pub ram_tier: String,
-    pub engine: String,
     pub model: String,
     pub language: String,
+    pub beam: usize,
     pub idle_unload_secs: u64,
 
     // [audio]
@@ -112,9 +113,9 @@ impl AppConfig {
         let low = ram_mb <= 4096;
         Self {
             ram_tier: "auto".to_string(),
-            engine: "auto".to_string(),
             model: "auto".to_string(),
             language: "en".to_string(),
+            beam: 4,
             idle_unload_secs: if low { 30 } else { 60 },
             mic_device: "default".to_string(),
             warm_mic: false,
@@ -222,14 +223,21 @@ impl AppConfig {
                         self.ram_tier = norm;
                     }
                 }
-                ("engine", "engine") => {
-                    let norm = val.to_ascii_lowercase();
-                    if matches!(norm.as_str(), "auto" | "moonshine" | "whisper" | "parakeet") {
-                        self.engine = norm;
+                ("engine", "model") => {
+                    // Upgrade legacy Moonshine model defaults cleanly to TinyASR auto-selection
+                    let lower = val.to_ascii_lowercase();
+                    if lower.starts_with("moonshine-") || lower.ends_with(".bin") {
+                        self.model = "auto".to_string();
+                    } else {
+                        self.model = val.to_string();
                     }
                 }
-                ("engine", "model") => self.model = val.to_string(),
                 ("engine", "language") => self.language = val.to_ascii_lowercase(),
+                ("engine", "beam") => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        self.beam = if n <= 1 { 1 } else { n.clamp(1, 8) };
+                    }
+                }
                 ("engine", "idle_unload_secs") => {
                     if let Ok(n) = val.parse::<u64>() {
                         self.idle_unload_secs = n.min(86_400);
@@ -345,13 +353,6 @@ impl AppConfig {
                 self.overrides.ram_tier = true;
             }
         }
-        if let Some(v) = env_fn("CRABB_ENGINE") {
-            let norm = v.trim().to_ascii_lowercase();
-            if !norm.is_empty() {
-                self.engine = norm;
-                self.overrides.engine = true;
-            }
-        }
         if let Some(v) = env_fn("CRABB_MODEL") {
             let t = v.trim();
             if !t.is_empty() {
@@ -364,6 +365,12 @@ impl AppConfig {
             if !norm.is_empty() {
                 self.language = norm;
                 self.overrides.language = true;
+            }
+        }
+        if let Some(v) = env_fn("CRABB_BEAM") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.beam = if n <= 1 { 1 } else { n.clamp(1, 8) };
+                self.overrides.beam = true;
             }
         }
         if let Some(v) = env_fn("CRABB_IDLE_UNLOAD_SECS") {
@@ -537,9 +544,9 @@ impl AppConfig {
             "# Crabb configuration\n\
              [engine]\n\
              ram_tier = {}\n\
-             engine = {}\n\
              model = {}\n\
              language = {}\n\
+             beam = {}\n\
              idle_unload_secs = {}\n\n\
              [audio]\n\
              mic_device = {}\n\
@@ -572,9 +579,9 @@ impl AppConfig {
              endpoint = {}\n\
              model = {}\n",
             self.ram_tier,
-            self.engine,
             self.model,
             self.language,
+            self.beam,
             self.idle_unload_secs,
             self.mic_device,
             self.warm_mic,
@@ -707,6 +714,148 @@ pub struct DiscoveredModel {
     pub path: PathBuf,
     pub disk_mb: f64,
     pub est_ram_mb: u32,
+    pub langs: Vec<String>,
+}
+
+pub fn candidate_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_ancestors = |start: PathBuf| {
+        roots.push(start.clone());
+        let mut cur = start.as_path();
+        for _ in 0..8 {
+            if let Some(parent) = cur.parent() {
+                roots.push(parent.to_path_buf());
+                cur = parent;
+            }
+        }
+    };
+    if let Some(dir) = exe_dir() {
+        push_ancestors(dir);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push_ancestors(cwd);
+    }
+    roots
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    let mut buf = vec![0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(0, buf.as_mut_ptr(), buf.len() as u32) };
+    if len == 0 {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..len as usize]);
+    Path::new(&s).parent().map(|p| p.to_path_buf())
+}
+
+pub fn find_model_asset(rel: &str) -> Option<PathBuf> {
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let p = Path::new(&local_app).join("Crabb").join("models").join(rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    for root in candidate_roots() {
+        for base in [root.clone(), root.join("models")] {
+            let p = base.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Reads language codes directly from a `.tzf` pack header without allocating model weights.
+pub fn read_tzf_langs(path: &Path) -> Vec<String> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut r = BufReader::with_capacity(4096, file);
+    let mut magic = [0u8; 4];
+    if r.read_exact(&mut magic).is_err() {
+        return Vec::new();
+    }
+    let has_text = match &magic {
+        b"TZF1" | b"TZF2" => false,
+        b"TZF3" | b"TZF4" | b"TZF5" | b"TZF6" | b"TZF7" => true,
+        _ => return Vec::new(),
+    };
+    let read_u32 = |r: &mut BufReader<File>| -> Option<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    };
+    let read_i32 = |r: &mut BufReader<File>| -> Option<i32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).ok()?;
+        Some(i32::from_le_bytes(b))
+    };
+    let read_str = |r: &mut BufReader<File>| -> Option<String> {
+        let mut b = [0u8; 2];
+        r.read_exact(&mut b).ok()?;
+        let n = u16::from_le_bytes(b) as usize;
+        let mut buf = vec![0u8; n];
+        r.read_exact(&mut buf).ok()?;
+        String::from_utf8(buf).ok()
+    };
+
+    let Some(cfg_n) = read_u32(&mut r) else {
+        return Vec::new();
+    };
+    if cfg_n > 4096 {
+        return Vec::new();
+    }
+    let mut cfg = BTreeMap::new();
+    for _ in 0..cfg_n {
+        let Some(k) = read_str(&mut r) else { return Vec::new(); };
+        let Some(v) = read_i32(&mut r) else { return Vec::new(); };
+        cfg.insert(k, v);
+    }
+
+    let mut text = BTreeMap::new();
+    if has_text {
+        let Some(text_n) = read_u32(&mut r) else {
+            return Vec::new();
+        };
+        if text_n > 16_384 {
+            return Vec::new();
+        }
+        for _ in 0..text_n {
+            let Some(k) = read_str(&mut r) else { return Vec::new(); };
+            let Some(v) = read_str(&mut r) else { return Vec::new(); };
+            text.insert(k, v);
+        }
+    }
+
+    let n_langs = cfg.get("n_langs").copied().unwrap_or(0).clamp(0, 256) as usize;
+    if n_langs == 0 {
+        return Vec::new();
+    }
+    let mut langs = Vec::with_capacity(n_langs);
+    if !text.is_empty() {
+        for k in 0..n_langs {
+            if let Some(code) = text.get(&format!("lang.{k}")).filter(|s| !s.is_empty()) {
+                langs.push(code.clone());
+            }
+        }
+    } else {
+        const V2: [&str; 9] = ["en", "ru", "uk", "es", "it", "pt", "uz", "fa", "km"];
+        if cfg.contains_key("lang.0") {
+            for k in 0..n_langs {
+                if let Some(&idx) = cfg.get(&format!("lang.{k}")) {
+                    if let Some(code) = V2.get(idx.max(0) as usize) {
+                        langs.push((*code).to_string());
+                    }
+                }
+            }
+        } else if n_langs == 3 {
+            langs.extend(["en", "ru", "uk"].into_iter().map(String::from));
+        } else if n_langs == 4 {
+            langs.extend(["en", "es", "it", "pt"].into_iter().map(String::from));
+        }
+    }
+    langs
 }
 
 pub fn discover_models() -> Vec<DiscoveredModel> {
@@ -717,36 +866,14 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
     if let Some(d) = crabb_data_dir() {
         roots.push(d.join("models"));
     }
-    for r in crate::ort::candidate_roots() {
+    for r in candidate_roots() {
         roots.push(r.join("models"));
-        roots.push(r.join("vendor").join("whisper.cpp").join("models"));
     }
 
     for dir in roots {
         if !dir.is_dir() {
             continue;
         }
-        // Check Moonshine v2 Tiny, Small, and Medium directories
-        for (folder, est_ram_mb) in [
-            ("moonshine-v2-tiny", 165u32),
-            ("moonshine-v2-small", 340u32),
-            ("moonshine-v2-medium", 460u32),
-        ] {
-            let ms_dir = dir.join(folder);
-            if ms_dir.join("encoder_int8.onnx").is_file()
-                && ms_dir.join("frontend.onnx").is_file()
-                && seen.insert(folder.to_string())
-            {
-                let bytes = dir_size_bytes(&ms_dir);
-                out.push(DiscoveredModel {
-                    name: folder.to_string(),
-                    path: ms_dir,
-                    disk_mb: bytes as f64 / (1024.0 * 1024.0),
-                    est_ram_mb,
-                });
-            }
-        }
-        // Scan .bin files (skipping whisper.cpp dummy test fixtures)
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -754,91 +881,117 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                     continue;
                 }
                 let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-                if !ext.eq_ignore_ascii_case("bin") {
+                if !ext.eq_ignore_ascii_case("tzf") {
                     continue;
                 }
                 let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
                 let key = fname.to_ascii_lowercase();
-                if key.starts_with("for-tests-") {
-                    continue;
-                }
                 let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if bytes < 2 * 1024 * 1024 {
+                if bytes < 1024 * 1024 {
                     continue;
                 }
                 if seen.insert(key) {
                     let disk_mb = bytes as f64 / (1024.0 * 1024.0);
-                    let est_ram_mb = if fname.contains("parakeet") {
-                        430
-                    } else {
-                        ((disk_mb * 1.45).round() as u32).max(64)
-                    };
+                    let est_ram_mb = ((disk_mb * 1.6).round() as u32 + 55).max(85);
+                    let langs = read_tzf_langs(&p);
                     out.push(DiscoveredModel {
                         name: fname.to_string(),
                         path: p,
                         disk_mb,
                         est_ram_mb,
+                        langs,
                     });
                 }
             }
         }
     }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     out
 }
 
-pub fn select_auto_model(tier: EffectiveRamTier, models: &[DiscoveredModel]) -> Option<String> {
+pub fn select_auto_model(_tier: EffectiveRamTier, models: &[DiscoveredModel]) -> Option<String> {
     let find_named = |target: &str| {
         models
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case(target))
             .map(|m| m.name.clone())
     };
-    match tier {
-        EffectiveRamTier::Low => {
-            for candidate in [
-                "moonshine-v2-tiny",
-                "ggml-base.en-q5_1.bin",
-                "ggml-tiny.en-q8_0.bin",
-                "ggml-base-q5_1.bin",
-                "ggml-base.en.bin",
-                "moonshine-v2-small",
-            ] {
-                if let Some(found) = find_named(candidate) {
-                    return Some(found);
-                }
-            }
-            models
-                .iter()
-                .find(|m| !m.name.to_ascii_lowercase().contains("parakeet"))
-                .map(|m| m.name.clone())
-        }
-        EffectiveRamTier::Pro => {
-            for candidate in [
-                "parakeet-tdt-0.6b-v3-q4_k.bin",
-                "moonshine-v2-small",
-                "moonshine-v2-tiny",
-            ] {
-                if let Some(found) = find_named(candidate) {
-                    return Some(found);
-                }
-            }
-            models.first().map(|m| m.name.clone())
+    for candidate in ["en-es-it-pt.tzf", "en-ru-uk.tzf", "hi-mr-ur.tzf"] {
+        if let Some(found) = find_named(candidate) {
+            return Some(found);
         }
     }
+    models.first().map(|m| m.name.clone())
 }
 
-fn dir_size_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
+pub fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn json_unescape_quoted(bytes: &[u8], start_after_quote: usize) -> Option<String> {
+    let mut pos = start_after_quote;
+    let mut out = String::new();
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        pos += 1;
+        if b == b'"' {
+            return Some(out);
+        }
+        if b == b'\\' && pos < bytes.len() {
+            let esc = bytes[pos];
+            pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'/' => out.push('/'),
+                other => out.push(other as char),
+            }
+        } else {
+            let start = pos - 1;
+            let width = if b < 0x80 {
+                1
+            } else if b & 0xE0 == 0xC0 {
+                2
+            } else if b & 0xF0 == 0xE0 {
+                3
+            } else {
+                4
+            };
+            let end = (start + width).min(bytes.len());
+            if let Ok(s) = std::str::from_utf8(&bytes[start..end]) {
+                out.push_str(s);
+            }
+            pos = end;
+        }
+    }
+    None
 }
 
 pub fn current_exe_quoted() -> Option<String> {
@@ -994,9 +1147,9 @@ mod tests {
         let path = temp_ini_path("roundtrip");
         let mut cfg = AppConfig::default_for_ram_mb(16384);
         cfg.ram_tier = "low".to_string();
-        cfg.engine = "moonshine".to_string();
-        cfg.model = "moonshine-v2-small".to_string();
+        cfg.model = "en-es-it-pt.tzf".to_string();
         cfg.language = "en".to_string();
+        cfg.beam = 1;
         cfg.idle_unload_secs = 45;
         cfg.mic_device = "USB Mic".to_string();
         cfg.warm_mic = true;
@@ -1024,13 +1177,13 @@ mod tests {
     fn env_var_precedence_and_overrides_flags() {
         let path = temp_ini_path("env");
         let mut file_cfg = AppConfig::default_for_ram_mb(16384);
-        file_cfg.engine = "moonshine".to_string();
         file_cfg.warm_mic = false;
         file_cfg.diag_enabled = false;
         file_cfg.save_to(&path).unwrap();
 
         let mut env = HashMap::new();
-        env.insert("CRABB_ENGINE", "whisper");
+        env.insert("CRABB_MODEL", "hi-mr-ur.tzf");
+        env.insert("CRABB_BEAM", "1");
         env.insert("CRABB_WARM_MIC", "1");
         env.insert("CRABB_DIAG", "true");
         env.insert("CRABB_IDLE_UNLOAD_SECS", "15");
@@ -1038,11 +1191,13 @@ mod tests {
         let loaded = AppConfig::load_with_env_from(Some(&path), 16384, |k| {
             env.get(k).map(|s| (*s).to_string())
         });
-        assert_eq!(loaded.engine, "whisper");
+        assert_eq!(loaded.model, "hi-mr-ur.tzf");
+        assert_eq!(loaded.beam, 1);
         assert!(loaded.warm_mic);
         assert!(loaded.diag_enabled);
         assert_eq!(loaded.idle_unload_secs, 15);
-        assert!(loaded.overrides.engine);
+        assert!(loaded.overrides.model);
+        assert!(loaded.overrides.beam);
         assert!(loaded.overrides.warm_mic);
         assert!(loaded.overrides.diag_enabled);
         assert!(loaded.overrides.idle_unload_secs);
@@ -1052,34 +1207,30 @@ mod tests {
     }
 
     #[test]
-    fn auto_model_selection_respects_ram_tier() {
+    fn auto_model_selection_prefers_starter_tzf_packs() {
         let models = vec![
             DiscoveredModel {
-                name: "parakeet-tdt-0.6b-v3-q4_k.bin".to_string(),
-                path: PathBuf::from("parakeet-tdt-0.6b-v3-q4_k.bin"),
-                disk_mb: 420.0,
-                est_ram_mb: 430,
+                name: "hi-mr-ur.tzf".to_string(),
+                path: PathBuf::from("hi-mr-ur.tzf"),
+                disk_mb: 35.0,
+                est_ram_mb: 111,
+                langs: vec!["hi".to_string(), "mr".to_string(), "ur".to_string()],
             },
             DiscoveredModel {
-                name: "ggml-base.en-q5_1.bin".to_string(),
-                path: PathBuf::from("ggml-base.en-q5_1.bin"),
-                disk_mb: 57.0,
-                est_ram_mb: 90,
-            },
-            DiscoveredModel {
-                name: "moonshine-v2-small".to_string(),
-                path: PathBuf::from("moonshine-v2-small"),
-                disk_mb: 202.0,
-                est_ram_mb: 340,
+                name: "en-es-it-pt.tzf".to_string(),
+                path: PathBuf::from("en-es-it-pt.tzf"),
+                disk_mb: 35.2,
+                est_ram_mb: 111,
+                langs: vec!["en".to_string(), "es".to_string(), "it".to_string(), "pt".to_string()],
             },
         ];
         assert_eq!(
             select_auto_model(EffectiveRamTier::Low, &models).as_deref(),
-            Some("ggml-base.en-q5_1.bin")
+            Some("en-es-it-pt.tzf")
         );
         assert_eq!(
             select_auto_model(EffectiveRamTier::Pro, &models).as_deref(),
-            Some("parakeet-tdt-0.6b-v3-q4_k.bin")
+            Some("en-es-it-pt.tzf")
         );
     }
 }

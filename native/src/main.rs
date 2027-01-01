@@ -9,7 +9,6 @@ mod downloader;
 mod history;
 mod hud;
 mod injector;
-mod ort;
 mod pipeline;
 mod rewrite;
 mod settings;
@@ -586,7 +585,7 @@ fn sync_hud_width(ctx: &mut AppContext, snap: bool) {
     }
 }
 
-fn enter_phase(ctx: &mut AppContext, phase: HudPhase, text: &str, badge: &str, hide_after_ms: u32) {
+fn enter_phase(ctx: &mut AppContext, phase: HudPhase, text: &str, hide_after_ms: u32) {
     unsafe {
         KillTimer(ctx.hwnd, TIMER_PHASE);
         KillTimer(ctx.hwnd, TIMER_FINALIZE_WATCHDOG);
@@ -595,7 +594,7 @@ fn enter_phase(ctx: &mut AppContext, phase: HudPhase, text: &str, badge: &str, h
             ctx.ptt_pending_latch = false;
         }
     }
-    ctx.state.set_phase(phase, text, badge);
+    ctx.state.set_phase(phase, text);
     if phase != HudPhase::Idle {
         sync_hud_width(ctx, phase == HudPhase::Listening);
     }
@@ -668,14 +667,14 @@ fn begin_listening(ctx: &mut AppContext, toggle_mode: bool) {
 
 fn begin_listening_with_mode(ctx: &mut AppContext, toggle_mode: bool, mode: DictationMode) {
     if !ctx.model_ready {
-        enter_phase(ctx, HudPhase::Error, "LOADING MOONSHINE MODEL...", "WAIT", 1500);
+        enter_phase(ctx, HudPhase::Error, "LOADING TINYASR MODEL...", 1500);
         return;
     }
 
     ctx.active_mode = mode;
     ctx.ptt_pending_latch = false;
     ctx.target_hwnd = injector::capture_foreground_window();
-    let uid = ctx.asr.begin_utterance_with_mode(mode);
+    let uid = ctx.asr.begin_utterance_opts(mode, toggle_mode);
     ctx.active_utterance_id = uid;
     ctx.toggle_mode = toggle_mode;
 
@@ -683,7 +682,7 @@ fn begin_listening_with_mode(ctx: &mut AppContext, toggle_mode: bool, mode: Dict
     let asr_busy = ctx.asr.busy_flag();
     if !ctx.mic.start_streaming(uid, toggle_mode, audio_tx, asr_busy) {
         ctx.asr.cancel_current();
-        enter_phase(ctx, HudPhase::Error, "NO MIC DETECTED", "ERROR", 1800);
+        enter_phase(ctx, HudPhase::Error, "NO MIC DETECTED", 1800);
         return;
     }
 
@@ -696,7 +695,7 @@ fn begin_listening_with_mode(ctx: &mut AppContext, toggle_mode: bool, mode: Dict
     } else {
         "Listening..."
     };
-    enter_phase(ctx, HudPhase::Listening, prompt, "REC 00:00", 0);
+    enter_phase(ctx, HudPhase::Listening, prompt, 0);
 }
 
 fn finish_listening(ctx: &mut AppContext) {
@@ -718,7 +717,7 @@ fn finish_listening(ctx: &mut AppContext) {
     } else {
         ctx.state.text.clone()
     };
-    enter_phase(ctx, HudPhase::Transcribing, &preview, "PROCESSING", 0);
+    enter_phase(ctx, HudPhase::Transcribing, &preview, 0);
 }
 
 fn cancel_dictation(ctx: &mut AppContext) {
@@ -736,7 +735,7 @@ fn cancel_dictation(ctx: &mut AppContext) {
     if is_scratchpad_target(ctx.target_hwnd) {
         post_scratchpad_final_text(String::new());
     }
-    enter_phase(ctx, HudPhase::Idle, "", "", 0);
+    enter_phase(ctx, HudPhase::Idle, "", 0);
 }
 
 fn begin_edit_mode(ctx: &mut AppContext) {
@@ -746,7 +745,7 @@ fn begin_edit_mode(ctx: &mut AppContext) {
     }
     let target_hwnd = injector::capture_foreground_window();
     let Some((selected_text, prev_clipboard)) = injector::capture_selection_via_clipboard() else {
-        enter_phase(ctx, HudPhase::Error, "Highlight text first", "NO SEL", 1500);
+        enter_phase(ctx, HudPhase::Error, "Highlight text first", 1500);
         return;
     };
     ctx.pending_edit = Some(PendingEdit {
@@ -768,7 +767,7 @@ fn launch_settings_window(ctx: &AppContext) {
         live_rms_bits: ctx.mic.rms_flag(),
         mix_format: ctx.mic.active_mix_format(),
         asr_engine_label: if ctx.model_name.is_empty() {
-            "Moonshine v2 Small".to_string()
+            "Telegram TinyASR".to_string()
         } else {
             ctx.model_name.clone()
         },
@@ -777,7 +776,7 @@ fn launch_settings_window(ctx: &AppContext) {
 
 fn paste_last_transcript(ctx: &mut AppContext) {
     if ctx.last_transcript.is_empty() {
-        enter_phase(ctx, HudPhase::Error, "No transcript to paste", "EMPTY", 1200);
+        enter_phase(ctx, HudPhase::Error, "No transcript to paste", 1200);
         return;
     }
     let text = ctx.last_transcript.clone();
@@ -789,14 +788,14 @@ fn paste_last_transcript(ctx: &mut AppContext) {
         ctx.config.clipboard_restore_ms,
     ) {
         Ok(InjectOutcome::BlockedPassword) => {
-            enter_phase(ctx, HudPhase::Error, "Blocked in password field", "SAFE", 1800);
+            enter_phase(ctx, HudPhase::Error, "Blocked in password field", 1800);
         }
         Ok(_) => {
             let preview = tail_preview(&text, 72);
-            enter_phase(ctx, HudPhase::Done, &preview, "PASTED", 1000);
+            enter_phase(ctx, HudPhase::Done, &preview, 1000);
         }
         Err(e) => {
-            enter_phase(ctx, HudPhase::Error, &e, "PASTE ERR", 1800);
+            enter_phase(ctx, HudPhase::Error, &e, 1800);
         }
     }
 }
@@ -819,7 +818,7 @@ unsafe fn show_tray_menu(
         let vad_tag = if vad_active { " + VAD" } else { "" };
         format!("Crabb — {model_name}{vad_tag} Ready")
     } else {
-        "Crabb — Loading Moonshine...".to_string()
+        "Crabb — Loading TinyASR...".to_string()
     };
     let hdr = wide(&status);
     let toggle_lbl = wide(if toggle_mode {
@@ -887,9 +886,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
         WM_TIMER => {
             with_app(|ctx| {
                 if wparam == TIMER_FRAME {
-                    let rms = ctx.mic.rms();
-                    let has_mic = ctx.mic.is_live_mic();
-                    ctx.state.step(rms, has_mic);
+                    ctx.state.step();
                     sync_hud_width(ctx, false);
                     if ctx.state.phase != HudPhase::Idle {
                         ctx.renderer.paint(
@@ -903,7 +900,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 } else if wparam == TIMER_PHASE {
                     KillTimer(ctx.hwnd, TIMER_PHASE);
                     if matches!(ctx.state.phase, HudPhase::Done | HudPhase::Error) {
-                        enter_phase(ctx, HudPhase::Idle, "", "", 0);
+                        enter_phase(ctx, HudPhase::Idle, "", 0);
                     }
                 } else if wparam == TIMER_FINALIZE_WATCHDOG {
                     KillTimer(ctx.hwnd, TIMER_FINALIZE_WATCHDOG);
@@ -1066,11 +1063,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             ctx.vad_active = vad_active;
                             let vad_str = if vad_active { " + Silero VAD" } else { "" };
                             let msg = format!("Ready ({name}{vad_str}) — Hold Right Alt");
-                            enter_phase(ctx, HudPhase::Done, &msg, "ASR READY", 2200);
+                            enter_phase(ctx, HudPhase::Done, &msg, 2200);
                         }
                         TranscriptEvent::ModelError(err) => {
                             ctx.model_ready = false;
-                            enter_phase(ctx, HudPhase::Error, &err, "ERROR", 2500);
+                            enter_phase(ctx, HudPhase::Error, &err, 2500);
                         }
                         TranscriptEvent::Partial {
                             utterance_id,
@@ -1116,7 +1113,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                 if is_scratchpad_target(ctx.target_hwnd) {
                                     post_scratchpad_final_text(String::new());
                                 }
-                                enter_phase(ctx, HudPhase::Idle, "", "", 0);
+                                enter_phase(ctx, HudPhase::Idle, "", 0);
                             } else if let Some(edit) = ctx.pending_edit.take() {
                                 let (rewritten, tag) = rewrite::rewrite_selection(
                                     &edit.selected_text,
@@ -1144,7 +1141,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                             ctx,
                                             HudPhase::Error,
                                             "Blocked in password field",
-                                            "SAFE",
                                             1800,
                                         );
                                     }
@@ -1153,17 +1149,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                             ctx,
                                             HudPhase::Done,
                                             "Focus moved — press Ctrl+Alt+V to paste",
-                                            "HELD",
                                             2400,
                                         );
                                     }
                                     Ok(InjectOutcome::Injected) => {
-                                        let badge = format!("{latency_ms}ms · {tag}");
                                         let preview = tail_preview(&rewritten, 72);
-                                        enter_phase(ctx, HudPhase::Done, &preview, &badge, 1200);
+                                        enter_phase(ctx, HudPhase::Done, &preview, 1200);
                                     }
                                     Err(e) => {
-                                        enter_phase(ctx, HudPhase::Error, &e, "PASTE ERR", 1800);
+                                        enter_phase(ctx, HudPhase::Error, &e, 1800);
                                     }
                                 }
                             } else if is_scratchpad_target(ctx.target_hwnd) {
@@ -1176,9 +1170,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                     text: text.clone(),
                                 });
                                 post_scratchpad_final_text(text.clone());
-                                let badge = format!("{latency_ms}ms · {}", mode.badge_label());
                                 let preview = tail_preview(&text, 72);
-                                enter_phase(ctx, HudPhase::Done, &preview, &badge, 1200);
+                                enter_phase(ctx, HudPhase::Done, &preview, 1200);
                             } else {
                                 ctx.last_transcript = text.clone();
                                 let _ = history::append_history_entry(&history::HistoryEntry {
@@ -1200,7 +1193,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                             ctx,
                                             HudPhase::Error,
                                             "Blocked in password field",
-                                            "SAFE",
                                             1800,
                                         );
                                     }
@@ -1209,17 +1201,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                             ctx,
                                             HudPhase::Done,
                                             "Focus moved — press Ctrl+Alt+V to paste",
-                                            "HELD",
                                             2400,
                                         );
                                     }
                                     Ok(InjectOutcome::Injected) => {
-                                        let badge = format!("{latency_ms}ms · {}", mode.badge_label());
                                         let preview = tail_preview(&text, 72);
-                                        enter_phase(ctx, HudPhase::Done, &preview, &badge, 1200);
+                                        enter_phase(ctx, HudPhase::Done, &preview, 1200);
                                     }
                                     Err(e) => {
-                                        enter_phase(ctx, HudPhase::Error, &e, "PASTE ERR", 1800);
+                                        enter_phase(ctx, HudPhase::Error, &e, 1800);
                                     }
                                 }
                             }
@@ -1229,7 +1219,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             message,
                         } => {
                             if utterance_id == ctx.active_utterance_id {
-                                enter_phase(ctx, HudPhase::Error, &message, "ERROR", 1800);
+                                enter_phase(ctx, HudPhase::Error, &message, 1800);
                             }
                         }
                     }
@@ -1261,7 +1251,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                         ctx,
                         HudPhase::Done,
                         "Hold Right Alt or Ctrl+Shift+Space",
-                        if ctx.model_ready { "READY" } else { "LOADING" },
                         1800,
                     );
                 });
@@ -1280,7 +1269,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 }),
                 CMD_TEST_SAMPLE => with_app(|ctx| {
                     if !ctx.model_ready {
-                        enter_phase(ctx, HudPhase::Error, "MOONSHINE STILL LOADING", "WAIT", 1500);
+                        enter_phase(ctx, HudPhase::Error, "TINYASR STILL LOADING", 1500);
                         return;
                     }
                     match find_sample_wav()
@@ -1294,13 +1283,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                 ctx,
                                 HudPhase::Transcribing,
                                 "Transcribing jfk.wav...",
-                                "PROCESSING",
                                 0,
                             );
                             ctx.asr.transcribe_test_clip(uid, pcm);
                         }
                         None => {
-                            enter_phase(ctx, HudPhase::Error, "jfk.wav NOT FOUND", "ERROR", 1800);
+                            enter_phase(ctx, HudPhase::Error, "jfk.wav NOT FOUND", 1800);
                         }
                     }
                 }),
@@ -1311,7 +1299,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     if !ctx.last_transcript.is_empty() {
                         let _ = injector::copy_text(&ctx.last_transcript);
                         let msg = tail_preview(&ctx.last_transcript, 44);
-                        enter_phase(ctx, HudPhase::Done, &msg, "COPIED", 900);
+                        enter_phase(ctx, HudPhase::Done, &msg, 900);
                     }
                 }),
                 CMD_LOCK_FOCUS => with_app(|ctx| {
@@ -1323,7 +1311,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     launch_settings_window(ctx);
                 }),
                 CMD_HIDE => with_app(|ctx| {
-                    enter_phase(ctx, HudPhase::Idle, "", "", 0);
+                    enter_phase(ctx, HudPhase::Idle, "", 0);
                 }),
                 CMD_QUIT => {
                     DestroyWindow(hwnd);
@@ -1368,7 +1356,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             ctx,
                             HudPhase::Transcribing,
                             "Transcribing jfk.wav...",
-                            "PROCESSING",
                             0,
                         );
                         ctx.asr.transcribe_test_clip(uid, pcm);
@@ -1666,7 +1653,7 @@ fn main() {
         });
 
         with_app(|ctx| {
-            enter_phase(ctx, HudPhase::Transcribing, "Loading local ASR...", "BOOT", 0);
+            enter_phase(ctx, HudPhase::Transcribing, "Loading local ASR...", 0);
         });
 
         let mut msg = std::mem::zeroed::<MSG>();

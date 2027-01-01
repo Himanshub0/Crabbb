@@ -28,14 +28,9 @@ pub enum HudPhase {
 pub struct HudState {
     pub phase: HudPhase,
     pub text: String,
-    pub badge: String,
-    pub mode_tag: &'static str,
-    pub started_at: Instant,
     pub phase_started_at: Instant,
     pub last_type_at: Instant,
     pub revealed_chars: usize,
-    pub led_levels: [f32; 7],
-    pub scan_phase: f32,
 }
 
 impl HudState {
@@ -44,24 +39,18 @@ impl HudState {
         Self {
             phase: HudPhase::Idle,
             text: String::new(),
-            badge: String::new(),
-            mode_tag: "CLEAN",
-            started_at: now,
             phase_started_at: now,
             last_type_at: now,
             revealed_chars: 0,
-            led_levels: [0.10; 7],
-            scan_phase: 0.0,
         }
     }
 
-    pub fn set_phase(&mut self, phase: HudPhase, text: impl Into<String>, badge: impl Into<String>) {
+    pub fn set_phase(&mut self, phase: HudPhase, text: impl Into<String>) {
         let now = Instant::now();
         let next_text = text.into();
         let same_prefix = common_char_prefix(&self.text, &next_text);
         self.phase = phase;
         self.text = next_text;
-        self.badge = badge.into();
         self.phase_started_at = now;
         self.last_type_at = now;
         self.revealed_chars = if phase == HudPhase::Idle {
@@ -71,13 +60,6 @@ impl HudState {
         } else {
             0
         };
-        if phase == HudPhase::Listening {
-            self.started_at = now;
-            self.led_levels = [0.10; 7];
-        }
-        if phase == HudPhase::Transcribing {
-            self.scan_phase = 0.0;
-        }
     }
 
     pub fn set_live_text(&mut self, next_text: &str) {
@@ -90,46 +72,19 @@ impl HudState {
         self.last_type_at = Instant::now();
     }
 
-    pub fn step(&mut self, live_rms: f32, has_live_mic: bool) {
-        let t = self.phase_started_at.elapsed().as_secs_f32();
+    pub fn step(&mut self) {
         let total_chars = self.text.chars().count();
-        if self.revealed_chars < total_chars {
-            let elapsed_ms = self.last_type_at.elapsed().as_millis();
-            if elapsed_ms >= 14 {
-                let remaining = total_chars - self.revealed_chars;
-                let step_chars = if remaining > 16 {
-                    3
-                } else if remaining > 6 {
-                    2
-                } else {
-                    1
-                };
-                self.revealed_chars = (self.revealed_chars + step_chars).min(total_chars);
-                self.last_type_at = Instant::now();
-            }
-        }
-        match self.phase {
-            HudPhase::Listening => {
-                let elapsed = self.started_at.elapsed().as_secs();
-                self.badge = format!("{} · REC {:02}:{:02}", self.mode_tag, elapsed / 60, elapsed % 60);
-
-                // Use real mic RMS when mic is available; otherwise show subtle tactile idle wave
-                let energy = if has_live_mic {
-                    live_rms.max(0.06)
-                } else {
-                    0.22 + 0.25 * (t * 4.2).sin().abs()
-                };
-
-                for i in 0..7 {
-                    let wave = 0.65 + 0.35 * (t * 10.0 + i as f32 * 0.9).sin();
-                    let target = (energy * wave * 1.35).clamp(0.10, 1.0);
-                    self.led_levels[i] += (target - self.led_levels[i]) * 0.28;
-                }
-            }
-            HudPhase::Transcribing => {
-                self.scan_phase += 0.16;
-            }
-            _ => {}
+        if self.revealed_chars < total_chars && self.last_type_at.elapsed().as_millis() >= 14 {
+            let remaining = total_chars - self.revealed_chars;
+            let step_chars = if remaining > 16 {
+                3
+            } else if remaining > 6 {
+                2
+            } else {
+                1
+            };
+            self.revealed_chars = (self.revealed_chars + step_chars).min(total_chars);
+            self.last_type_at = Instant::now();
         }
     }
 
@@ -152,17 +107,6 @@ impl HudState {
     pub fn target_logical_width(&self) -> f32 {
         let chars = (self.revealed_chars.max(self.text.chars().count().min(12)) + 1) as f32;
         (60.0 + chars * 11.2).clamp(260.0, 760.0)
-    }
-
-    #[allow(dead_code)]
-    pub fn border_bgr(&self) -> u32 {
-        match self.phase {
-            HudPhase::Listening => 0x00_33_33_3C,    // crisp subtle dark border
-            HudPhase::Transcribing => 0x00_0B_9E_F5, // #F59E0B in BBGGRR
-            HudPhase::Done => 0x00_81_B9_10,         // #10B981 in BBGGRR
-            HudPhase::Error => 0x00_44_44_EF,        // #EF4444 in BBGGRR
-            HudPhase::Idle => 0x00_2A_2A_30,
-        }
     }
 }
 
@@ -371,7 +315,7 @@ impl Drop for HudRenderer {
     }
 }
 
-fn common_char_prefix(a: &str, b: &str) -> usize {
+pub fn common_char_prefix(a: &str, b: &str) -> usize {
     a.chars()
         .zip(b.chars())
         .take_while(|(ca, cb)| ca == cb)

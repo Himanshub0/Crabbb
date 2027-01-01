@@ -2,56 +2,47 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use crate::ort::{cstr_lit, find_model_asset, shared_ort_runtime, OrtRuntime, OrtSession, OrtValueGuard};
+use crate::config::find_model_asset;
 use crate::pipeline::VadGate;
 
 pub const VAD_FRAME_SAMPLES: usize = 512; // 32ms @ 16kHz
 pub const VAD_BATCH_FRAMES: usize = 3; // 96ms = 1536 samples batched energy pre-check
 pub const PRE_ROLL_FRAMES: usize = 10; // 320ms pre-roll before speech onset
-pub const MOONSHINE_CHUNK_SAMPLES: usize = 640; // 40ms @ 16kHz (required frontend chunk alignment)
+pub const TINYASR_CHUNK_SAMPLES: usize = 640; // 40ms @ 16kHz (TinyASR Session frame alignment)
 const PAUSE_SILENCE_HOLD_FRAMES: usize = 50; // 1.60s pause in Hold-to-Talk keeps mid-sentence clauses intact
 const PAUSE_SILENCE_TOGGLE_FRAMES: usize = 34; // 1.08s pause in Hands-Free Toggle commits segments cleanly
 const TRAILING_KEEP_FRAMES: usize = 6; // keep ~192ms tail on pause split
 const OVERLAP_FRAMES: usize = 5; // 160ms overlap across forced max-chunk splits
-const MAX_CHUNK_FRAMES: usize = 2000; // 64s max continuous speech segment (< 82s Moonshine 4096 pos limit)
+const MAX_HOLD_CHUNK_FRAMES: usize = 625; // 20s max continuous segment
+const MAX_TOGGLE_CHUNK_FRAMES: usize = 625; // 20s cap in Toggle mode (issue #127 memory-growth guard)
 const MIN_VOICED_FRAMES: usize = 5; // 160ms minimum voiced speech to reject accidental taps
 const HOLD_PARTIAL_MIN_VOICED_FRAMES: usize = 47; // >= 1.504s voiced speech before HUD partials in Hold-to-Talk
 const PARTIAL_CADENCE_SAMPLES: usize = 16_000 * 420 / 1000; // ~420ms between live partial decodes
 const SILENCE_BOUNDARY_PAD: usize = 3840; // 240ms = 6 * 640 clean boundary padding
 
-const SILERO_CONTEXT_SAMPLES: usize = 64;
-const SILERO_STATE_LEN: usize = 2 * 1 * 128;
-
 pub fn find_silero_vad_onnx_path() -> Option<PathBuf> {
     find_model_asset("silero_vad.onnx")
 }
 
-/// Persistent Silero VAD ONNX gate running single-threaded on `onnxruntime.dll`.
+/// Pure-Rust Silero VAD v5/v6 gate powered by `tinyasr::Vad` (zero `onnxruntime.dll` dependency).
 pub struct SileroVadGate {
-    rt: Arc<OrtRuntime>,
-    session: OrtSession,
-    state: Vec<f32>,
-    next_state: Vec<f32>,
-    context: [f32; SILERO_CONTEXT_SAMPLES],
-    input_buf: Vec<f32>,
+    vad: tinyasr::Vad,
+    state: tinyasr::VadState,
+    input_buf: [f32; VAD_FRAME_SAMPLES],
 }
 
 impl SileroVadGate {
     pub fn load_default() -> Result<Self, String> {
         let model_path = find_silero_vad_onnx_path()
             .ok_or_else(|| "silero_vad.onnx not found".to_string())?;
-        let rt = shared_ort_runtime()?;
-        // 1 intra-op thread + CPU memory arena/pattern disabled (< 5 MB total footprint)
-        let session = rt.create_session(&model_path, 1)?;
+        let bytes = std::fs::read(&model_path)
+            .map_err(|e| format!("Failed reading {}: {e}", model_path.display()))?;
+        let vad = tinyasr::Vad::from_onnx(&bytes).map_err(|e| e.to_string())?;
         Ok(Self {
-            rt,
-            session,
-            state: vec![0.0f32; SILERO_STATE_LEN],
-            next_state: vec![0.0f32; SILERO_STATE_LEN],
-            context: [0.0f32; SILERO_CONTEXT_SAMPLES],
-            input_buf: vec![0.0f32; SILERO_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES],
+            vad,
+            state: tinyasr::VadState::new(),
+            input_buf: [0.0f32; VAD_FRAME_SAMPLES],
         })
     }
 }
@@ -61,59 +52,18 @@ impl VadGate for SileroVadGate {
         if frame_16k.is_empty() {
             return 0.0;
         }
-        self.input_buf[..SILERO_CONTEXT_SAMPLES].copy_from_slice(&self.context);
-        let tail = &mut self.input_buf[SILERO_CONTEXT_SAMPLES..];
         let copy_n = frame_16k.len().min(VAD_FRAME_SAMPLES);
-        tail[..copy_n].copy_from_slice(&frame_16k[..copy_n]);
+        self.input_buf[..copy_n].copy_from_slice(&frame_16k[..copy_n]);
         if copy_n < VAD_FRAME_SAMPLES {
-            tail[copy_n..].fill(0.0);
+            self.input_buf[copy_n..].fill(0.0);
         }
-
-        let in_dims = [1i64, (SILERO_CONTEXT_SAMPLES + VAD_FRAME_SAMPLES) as i64];
-        let state_dims = [2i64, 1i64, 128i64];
-        let sr_data = [16_000i64];
-
-        let Ok(v_in) = OrtValueGuard::from_f32_slice(&self.rt, &in_dims, &self.input_buf) else {
-            return 0.0;
-        };
-        let Ok(v_state) = OrtValueGuard::from_f32_slice(&self.rt, &state_dims, &self.state) else {
-            return 0.0;
-        };
-        let Ok(v_sr) = OrtValueGuard::from_i64_slice(&self.rt, &[], &sr_data) else {
-            return 0.0;
-        };
-
-        let in_names = [cstr_lit(b"input\0"), cstr_lit(b"state\0"), cstr_lit(b"sr\0")];
-        let out_names = [cstr_lit(b"output\0"), cstr_lit(b"stateN\0")];
-        let Ok(outputs) = self
-            .session
-            .run(&in_names, &[&v_in, &v_state, &v_sr], &out_names)
-        else {
-            return 0.0;
-        };
-
-        let prob = outputs[0]
-            .as_f32_slice()
-            .ok()
-            .and_then(|s| s.first().copied())
-            .filter(|p| p.is_finite())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
-
-        if let Ok(st_out) = outputs[1].as_f32_slice() {
-            if st_out.len() == SILERO_STATE_LEN {
-                self.next_state.copy_from_slice(st_out);
-                std::mem::swap(&mut self.state, &mut self.next_state);
-            }
-        }
-        self.context
-            .copy_from_slice(&self.input_buf[VAD_FRAME_SAMPLES..]);
-        prob
+        self.vad
+            .chunk(&mut self.state, &self.input_buf)
+            .clamp(0.0, 1.0)
     }
 
     fn reset(&mut self) {
-        self.state.fill(0.0);
-        self.context.fill(0.0);
+        self.state = tinyasr::VadState::new();
     }
 }
 
@@ -166,13 +116,13 @@ fn soft_limit_sample(s: f32) -> f32 {
 }
 
 fn pad_to_640_multiple(buf: &mut Vec<f32>) {
-    let rem = buf.len() % MOONSHINE_CHUNK_SAMPLES;
+    let rem = buf.len() % TINYASR_CHUNK_SAMPLES;
     if rem != 0 {
-        buf.resize(buf.len() + (MOONSHINE_CHUNK_SAMPLES - rem), 0.0);
+        buf.resize(buf.len() + (TINYASR_CHUNK_SAMPLES - rem), 0.0);
     }
 }
 
-/// Streaming VAD segmenter yielding 640-sample (40ms) aligned chunks incrementally for Moonshine v2.
+/// Streaming VAD segmenter yielding 640-sample (40ms) aligned chunks incrementally for TinyASR.
 pub struct SpeechSegmenter {
     toggle_mode: bool,
     pause_silence_frames: usize,
@@ -268,8 +218,8 @@ impl SpeechSegmenter {
             * VAD_FRAME_SAMPLES;
         let streamable_end = self.active_pcm.len().saturating_sub(withheld);
         let avail = streamable_end.saturating_sub(self.streamed_samples);
-        let aligned = (avail / MOONSHINE_CHUNK_SAMPLES) * MOONSHINE_CHUNK_SAMPLES;
-        if aligned < MOONSHINE_CHUNK_SAMPLES {
+        let aligned = (avail / TINYASR_CHUNK_SAMPLES) * TINYASR_CHUNK_SAMPLES;
+        if aligned < TINYASR_CHUNK_SAMPLES {
             return None;
         }
 
@@ -411,8 +361,13 @@ impl SpeechSegmenter {
             return out;
         }
 
-        // 2) Max-segment split (< 82 s Moonshine 4096 pos limit)
-        if self.active_pcm.len() >= MAX_CHUNK_FRAMES * VAD_FRAME_SAMPLES {
+        // 2) Max-segment split (20s cap so noisy Toggle/Hold segments never grow Session buffers unbounded)
+        let max_frames = if self.toggle_mode {
+            MAX_TOGGLE_CHUNK_FRAMES
+        } else {
+            MAX_HOLD_CHUNK_FRAMES
+        };
+        if self.active_pcm.len() >= max_frames * VAD_FRAME_SAMPLES {
             let start = self.streamed_samples.min(self.active_pcm.len());
             let rem = &self.active_pcm[start..];
             let mut buf = if !self.leading_pad_emitted {
@@ -495,7 +450,7 @@ impl SpeechSegmenter {
     }
 }
 
-/// Offline chunk helper: soft-limits, wraps with 240 ms silence pads, and aligns to 640-sample Moonshine boundary.
+/// Offline chunk helper: soft-limits, wraps with 240 ms silence pads, and aligns to 640-sample TinyASR frame boundary.
 pub fn soft_limit_and_pad_chunk(samples: &[f32]) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
@@ -600,9 +555,7 @@ mod tests {
         let wav = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
-            .join("vendor")
-            .join("whisper.cpp")
-            .join("samples")
+            .join("assets")
             .join("jfk.wav");
         if wav.is_file() {
             if let Ok((pcm, _)) = crate::diag::load_wav_any_to_16k_mono(&wav) {

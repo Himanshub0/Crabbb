@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::{atomic_replace_file, crabb_data_dir};
+use crate::config::{atomic_replace_file, crabb_data_dir, json_escape, json_unescape_quoted};
 
 pub const MAX_HISTORY_ENTRIES: usize = 500;
 
@@ -56,22 +56,6 @@ fn format_unix_hhmm(secs: u64) -> String {
     format!("{yr:04}-{m:02}-{d:02} {hh:02}:{mm:02}Z")
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn json_extract_u64(line: &str, key: &str) -> Option<u64> {
     let pat = format!("\"{key}\":");
     let idx = line.find(&pat)?;
@@ -85,45 +69,7 @@ fn json_extract_u64(line: &str, key: &str) -> Option<u64> {
 fn json_extract_str(line: &str, key: &str) -> Option<String> {
     let pat = format!("\"{key}\":\"");
     let idx = line.find(&pat)?;
-    let bytes = line.as_bytes();
-    let mut pos = idx + pat.len();
-    let mut out = String::new();
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        pos += 1;
-        if b == b'"' {
-            return Some(out);
-        }
-        if b == b'\\' && pos < bytes.len() {
-            let esc = bytes[pos];
-            pos += 1;
-            match esc {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                other => out.push(other as char),
-            }
-        } else {
-            let start = pos - 1;
-            let width = if b < 0x80 {
-                1
-            } else if b & 0xE0 == 0xC0 {
-                2
-            } else if b & 0xF0 == 0xE0 {
-                3
-            } else {
-                4
-            };
-            let end = (start + width).min(bytes.len());
-            if let Ok(s) = std::str::from_utf8(&bytes[start..end]) {
-                out.push_str(s);
-            }
-            pos = end;
-        }
-    }
-    None
+    json_unescape_quoted(line.as_bytes(), idx + pat.len())
 }
 
 impl HistoryEntry {

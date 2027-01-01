@@ -40,11 +40,9 @@ Name: "startup"; Description: "Launch {#MyAppName} automatically when Windows st
 
 [Files]
 Source: "..\native\target\release\crabb.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\vendor\onnxruntime\lib\onnxruntime.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\vendor\onnxruntime\lib\onnxruntime_providers_shared.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\crabb.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\models\silero_vad.onnx"; DestDir: "{app}\models"; Flags: ignoreversion
-Source: "..\models\moonshine-v2-small\*"; DestDir: "{app}\models\moonshine-v2-small"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\models\en-es-it-pt.tzf"; DestDir: "{app}\models"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\crabb.ico"

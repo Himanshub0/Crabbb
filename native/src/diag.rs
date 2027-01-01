@@ -3,14 +3,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-use crate::asr::{merge_chunk_text, MoonshineEngine};
+use crate::asr::{merge_chunk_text, TinyAsrEngine};
 use crate::audio::{
     downsample_and_downmix_to_16k, process_pre_agc_batches, StreamingAgc, StreamingHpf,
 };
 use crate::cleanup::RulePostProcessor;
-use crate::pipeline::{AsrEngine, PostProcessor, VadGate};
+use crate::config::{json_escape, now_unix_ms, AppConfig};
+use crate::pipeline::{PostProcessor, VadGate};
 use crate::vad::{EnergyVadGate, SileroVadGate, SpeechSegmenter};
 use crate::win32::{
     process_mem_stats, CliStdout, WAVEFORMATEXTENSIBLE_PACKED, WAVEFORMATEX_PACKED,
@@ -114,32 +115,6 @@ fn diag_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-fn unix_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Logs one-time audio open / channel health metadata (stdout/stderr always; diag.jsonl only when CRABB_DIAG=1).
 pub fn log_audio_event(msg: &str) {
     eprintln!("[crabb-audio] {msg}");
@@ -149,7 +124,7 @@ pub fn log_audio_event(msg: &str) {
     if let Some(dir) = diag_dir() {
         let log_path = dir.join("diag.jsonl");
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-            let ts = unix_ms();
+            let ts = now_unix_ms();
             let esc = json_escape(msg);
             let _ = writeln!(f, "{{\"ts_ms\":{ts},\"event\":\"audio\",\"detail\":\"{esc}\"}}");
         }
@@ -208,7 +183,7 @@ pub struct DiagUtteranceRecord<'a> {
 
 pub fn dump_utterance_diag_to_dir(dir: &Path, rec: &DiagUtteranceRecord<'_>) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("Failed creating diag dir: {e}"))?;
-    let ts = unix_ms();
+    let ts = now_unix_ms();
     let base = format!("{ts}_{}", rec.utterance_id);
     if !rec.raw_16k.is_empty() {
         write_wav_16k_mono(&dir.join(format!("{base}_raw16k.wav")), rec.raw_16k)?;
@@ -473,11 +448,12 @@ pub fn run_bench(folder: &Path) -> i32 {
     };
     let mem_vad = process_mem_stats();
 
+    let cfg = AppConfig::load();
     let t_load = Instant::now();
-    let mut engine = match MoonshineEngine::load_default() {
+    let engine = match TinyAsrEngine::load_for_config(&cfg) {
         Ok(e) => e,
         Err(e) => {
-            out.write_line(&format!("ERROR: failed loading Moonshine v2 Small: {e}"));
+            out.write_line(&format!("ERROR: failed loading TinyASR: {e}"));
             return 1;
         }
     };
@@ -486,8 +462,11 @@ pub fn run_bench(folder: &Path) -> i32 {
     let post_processor = RulePostProcessor::from_default_config();
 
     out.write_line(&format!(
-        "Crabb Bench | engine={} | cold_load={:.1}ms | clips={}",
+        "Crabb Bench | engine={} | lang={} | beam={} | threads={} | cold_load={:.1}ms | clips={}",
         engine.name(),
+        engine.lang(),
+        engine.beam(),
+        engine.threads(),
         cold_load_ms,
         wav_files.len()
     ));
@@ -524,15 +503,14 @@ pub fn run_bench(folder: &Path) -> i32 {
         agc.reset();
         vad_gate.reset();
         segmenter.reset();
-        engine.reset();
         accum.clear();
 
+        let mut stream = engine.start_stream(false);
         let mut merged_raw = String::new();
         let mut err_msg: Option<String> = None;
         let mut stream_compute_ms = 0.0f64;
-        let mut has_uncommitted = false;
 
-        // Stream in 80 ms slices just like live WASAPI->Resampler delivery (frontend + encoder while speaking)
+        // Stream in 80 ms slices just like live WASAPI->Resampler delivery
         for slice in pcm.chunks_mut(1280) {
             hpf.filter_in_place(slice);
             accum.extend_from_slice(slice);
@@ -548,19 +526,13 @@ pub fn run_bench(folder: &Path) -> i32 {
                         return;
                     }
                     let tc = Instant::now();
-                    match engine.feed_streaming_chunk(&emit.pcm_16k, emit.is_final_segment) {
-                        Ok(()) => {
+                    match stream.push(&emit.pcm_16k) {
+                        Ok(_) => {
                             if emit.is_final_segment {
-                                match engine.decode_current(false, None, 0) {
-                                    Ok(raw) => {
-                                        merged_raw = merge_chunk_text(&merged_raw, &raw);
-                                        engine.reset();
-                                        has_uncommitted = false;
-                                    }
+                                match stream.finish_segment() {
+                                    Ok(raw) => merged_raw = raw,
                                     Err(e) => err_msg = Some(e),
                                 }
-                            } else {
-                                has_uncommitted = true;
                             }
                         }
                         Err(e) => err_msg = Some(e),
@@ -570,7 +542,7 @@ pub fn run_bench(folder: &Path) -> i32 {
             );
         }
 
-        // Key-up simulation: flush final tail + decode uncommitted memory
+        // Key-up simulation: flush final tail + immediately call session.finish()
         let t_rel = Instant::now();
         process_pre_agc_batches(
             &mut accum,
@@ -583,19 +555,13 @@ pub fn run_bench(folder: &Path) -> i32 {
                 if err_msg.is_some() {
                     return;
                 }
-                match engine.feed_streaming_chunk(&emit.pcm_16k, emit.is_final_segment) {
-                    Ok(()) => {
+                match stream.push(&emit.pcm_16k) {
+                    Ok(_) => {
                         if emit.is_final_segment {
-                            match engine.decode_current(false, None, 0) {
-                                Ok(raw) => {
-                                    merged_raw = merge_chunk_text(&merged_raw, &raw);
-                                    engine.reset();
-                                    has_uncommitted = false;
-                                }
+                            match stream.finish_segment() {
+                                Ok(raw) => merged_raw = raw,
                                 Err(e) => err_msg = Some(e),
                             }
-                        } else {
-                            has_uncommitted = true;
                         }
                     }
                     Err(e) => err_msg = Some(e),
@@ -604,29 +570,22 @@ pub fn run_bench(folder: &Path) -> i32 {
         );
         if err_msg.is_none() {
             if let Some(tail) = segmenter.finish(true) {
-                match engine.feed_streaming_chunk(&tail.pcm_16k, true) {
-                    Ok(()) => match engine.decode_current(false, None, 0) {
-                        Ok(raw) => {
-                            merged_raw = merge_chunk_text(&merged_raw, &raw);
-                            engine.reset();
-                        }
+                match stream.push(&tail.pcm_16k) {
+                    Ok(_) => match stream.finish_segment() {
+                        Ok(raw) => merged_raw = raw,
                         Err(e) => err_msg = Some(e),
                     },
                     Err(e) => err_msg = Some(e),
                 }
-            } else if has_uncommitted {
-                match engine.feed_streaming_chunk(&[], true) {
-                    Ok(()) => match engine.decode_current(false, None, 0) {
-                        Ok(raw) => {
-                            merged_raw = merge_chunk_text(&merged_raw, &raw);
-                            engine.reset();
-                        }
-                        Err(e) => err_msg = Some(e),
-                    },
+            } else if stream.has_open_session() {
+                match stream.finish_segment() {
+                    Ok(raw) => merged_raw = raw,
                     Err(e) => err_msg = Some(e),
                 }
             }
         }
+        stream.abort_and_drop();
+        let _ = merge_chunk_text;
         let release_ms = t_rel.elapsed().as_secs_f64() * 1000.0;
         let total_clip_ms = stream_compute_ms + release_ms;
         let clean = post_processor.process(&merged_raw);
@@ -733,7 +692,7 @@ pub fn run_bench(folder: &Path) -> i32 {
         std::thread::sleep(std::time::Duration::from_secs(unload_secs));
         let mem_unloaded = process_mem_stats();
         let t_reload = Instant::now();
-        match MoonshineEngine::load_default() {
+        match TinyAsrEngine::load_for_config(&cfg) {
             Ok(reloaded) => {
                 let reload_ms = t_reload.elapsed().as_secs_f64() * 1000.0;
                 let mem_reloaded = process_mem_stats();
@@ -809,8 +768,8 @@ mod tests {
             vad_speech_ms: 640,
             cold_start_ms: 12,
             asr_ms: 215,
-            engine: "moonshine-v2-small-int8",
-            model: "moonshine-v2-small",
+            engine: "tinyasr",
+            model: "en-es-it-pt.tzf",
             raw_text: " um hello \"world\" ",
             clean_text: "Hello \"world\".",
             raw_16k: &raw,
@@ -827,8 +786,8 @@ mod tests {
             "\"vad_speech_ms\"",
             "\"cold_start_ms\"",
             "\"asr_ms\"",
-            "\"engine\":\"moonshine-v2-small-int8\"",
-            "\"model\":\"moonshine-v2-small\"",
+            "\"engine\":\"tinyasr\"",
+            "\"model\":\"en-es-it-pt.tzf\"",
             "\"raw_text\"",
             "\"clean_text\"",
         ] {

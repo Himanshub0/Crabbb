@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "crabb"
 version = "0.1.0"
+dependencies = [
+ "tinyasr",
+]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"

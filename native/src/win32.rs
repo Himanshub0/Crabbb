@@ -48,11 +48,9 @@ pub const ES_LEFT: u32 = 0x0000;
 pub const ES_MULTILINE: u32 = 0x0004;
 pub const ES_AUTOVSCROLL: u32 = 0x0040;
 pub const ES_AUTOHSCROLL: u32 = 0x0080;
-pub const ES_READONLY: u32 = 0x0800;
 pub const ES_WANTRETURN: u32 = 0x1000;
 pub const BS_PUSHBUTTON: u32 = 0x0000;
 pub const BS_DEFPUSHBUTTON: u32 = 0x0001;
-pub const BS_OWNERDRAW: u32 = 0x000B;
 
 pub const SWP_NOACTIVATE: u32 = 0x0010;
 pub const SWP_NOMOVE: u32 = 0x0002;
@@ -67,7 +65,6 @@ pub const WM_SETFOCUS: u32 = 0x0007;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_ERASEBKGND: u32 = 0x0014;
-pub const WM_DRAWITEM: u32 = 0x002B;
 pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_SETICON: u32 = 0x0080;
 pub const WM_NULL: u32 = 0x0000;
@@ -76,34 +73,6 @@ pub const ICON_BIG: usize = 1;
 pub const IMAGE_ICON: u32 = 1;
 pub const LR_LOADFROMFILE: u32 = 0x0010;
 
-// Shared Crabb Control Deck & Dialog Palette (Win32 COLORREF = 0x00BBGGRR)
-pub const CRABB_CLR_BG: u32 = 0x00_0D_0B_0B; // #0B0B0D
-pub const CRABB_CLR_RAIL: u32 = 0x00_11_0F_0F; // #0F0F11
-pub const CRABB_CLR_CARD: u32 = 0x00_17_13_13; // #131317
-pub const CRABB_CLR_CARD_HOVER: u32 = 0x00_22_1B_1B; // #1B1B22
-pub const CRABB_CLR_BORDER: u32 = 0x00_2B_24_24; // #24242B
-pub const CRABB_CLR_ACCENT: u32 = 0x00_00_4D_FF; // #FF4D00
-pub const CRABB_CLR_ACCENT_DIM: u32 = 0x00_14_25_4A;
-pub const CRABB_CLR_TEXT: u32 = 0x00_F6_F4_F4; // #F4F4F6
-pub const CRABB_CLR_TEXT_SEC: u32 = 0x00_AF_A3_9C; // #9CA3AF
-pub const CRABB_CLR_TEXT_MUTED: u32 = 0x00_80_72_6B; // #6B7280
-pub const CRABB_CLR_GREEN: u32 = 0x00_81_B9_10; // #10B981
-pub const CRABB_CLR_AMBER: u32 = 0x00_0B_9E_F5; // #F59E0B
-pub const CRABB_CLR_ERROR: u32 = 0x00_44_44_EF; // #EF4444
-
-#[repr(C)]
-pub struct DRAWITEMSTRUCT {
-    pub CtlType: UINT,
-    pub CtlID: UINT,
-    pub itemID: UINT,
-    pub itemAction: UINT,
-    pub itemState: UINT,
-    pub hwndItem: HWND,
-    pub hDC: HDC,
-    pub rcItem: RECT,
-    pub itemData: usize,
-}
-pub const WM_KEYDOWN_MSG: u32 = 0x0100;
 pub const WM_COMMAND: u32 = 0x0111;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_CTLCOLOREDIT: u32 = 0x0133;
@@ -314,29 +283,6 @@ pub struct BITMAPINFOHEADER {
 pub struct BITMAPINFO {
     pub bmiHeader: BITMAPINFOHEADER,
     pub bmiColors: [u32; 1],
-}
-
-#[repr(C)]
-pub struct MARGINS {
-    pub cxLeftWidth: i32,
-    pub cxRightWidth: i32,
-    pub cyTopHeight: i32,
-    pub cyBottomHeight: i32,
-}
-
-#[repr(C)]
-pub struct ACCENT_POLICY {
-    pub AccentState: i32,
-    pub AccentFlags: i32,
-    pub GradientColor: u32,
-    pub AnimationId: i32,
-}
-
-#[repr(C)]
-pub struct WINDOWCOMPOSITIONATTRIBDATA {
-    pub Attrib: u32,
-    pub pvData: *mut c_void,
-    pub cbData: usize,
 }
 
 #[repr(C)]
@@ -971,39 +917,6 @@ extern "system" {
     pub fn WinHttpCloseHandle(hInternet: *mut c_void) -> BOOL;
 }
 
-#[link(name = "bcrypt")]
-extern "system" {
-    pub fn BCryptOpenAlgorithmProvider(
-        phAlgorithm: *mut *mut c_void,
-        pszAlgId: *const u16,
-        pszImplementation: *const u16,
-        dwFlags: DWORD,
-    ) -> i32;
-    pub fn BCryptCloseAlgorithmProvider(hAlgorithm: *mut c_void, dwFlags: DWORD) -> i32;
-    pub fn BCryptCreateHash(
-        hAlgorithm: *mut c_void,
-        phHash: *mut *mut c_void,
-        pbHashObject: *mut u8,
-        cbHashObject: DWORD,
-        pbSecret: *mut u8,
-        cbSecret: DWORD,
-        dwFlags: DWORD,
-    ) -> i32;
-    pub fn BCryptHashData(
-        hHash: *mut c_void,
-        pbInput: *mut u8,
-        cbInput: DWORD,
-        dwFlags: DWORD,
-    ) -> i32;
-    pub fn BCryptFinishHash(
-        hHash: *mut c_void,
-        pbOutput: *mut u8,
-        cbOutput: DWORD,
-        dwFlags: DWORD,
-    ) -> i32;
-    pub fn BCryptDestroyHash(hHash: *mut c_void) -> i32;
-}
-
 #[link(name = "advapi32")]
 extern "system" {
     pub fn CredWriteW(Credential: *const CREDENTIALW, Flags: DWORD) -> BOOL;
@@ -1044,7 +957,6 @@ extern "system" {
 
 #[link(name = "dwmapi")]
 extern "system" {
-    pub fn DwmExtendFrameIntoClientArea(hWnd: HWND, pMarInset: *const MARGINS) -> i32;
     pub fn DwmSetWindowAttribute(hwnd: HWND, dwAttribute: DWORD, pvAttribute: *const c_void, cbAttribute: DWORD) -> i32;
 }
 
@@ -1061,16 +973,6 @@ extern "system" {
     pub fn GdipGraphicsClear(graphics: *mut c_void, color: u32) -> i32;
     pub fn GdipCreateSolidFill(color: u32, brush: *mut *mut c_void) -> i32;
     pub fn GdipDeleteBrush(brush: *mut c_void) -> i32;
-    pub fn GdipCreatePen1(color: u32, width: f32, unit: i32, pen: *mut *mut c_void) -> i32;
-    pub fn GdipDeletePen(pen: *mut c_void) -> i32;
-    pub fn GdipDrawLine(graphics: *mut c_void, pen: *mut c_void, x1: f32, y1: f32, x2: f32, y2: f32) -> i32;
-    pub fn GdipFillEllipse(graphics: *mut c_void, brush: *mut c_void, x: f32, y: f32, width: f32, height: f32) -> i32;
-    pub fn GdipCreatePath(brushMode: i32, path: *mut *mut c_void) -> i32;
-    pub fn GdipDeletePath(path: *mut c_void) -> i32;
-    pub fn GdipAddPathArc(path: *mut c_void, x: f32, y: f32, width: f32, height: f32, startAngle: f32, sweepAngle: f32) -> i32;
-    pub fn GdipClosePathFigure(path: *mut c_void) -> i32;
-    pub fn GdipFillPath(graphics: *mut c_void, brush: *mut c_void, path: *mut c_void) -> i32;
-    pub fn GdipDrawPath(graphics: *mut c_void, pen: *mut c_void, path: *mut c_void) -> i32;
     pub fn GdipCreateFontFamilyFromName(name: *const u16, fontCollection: *mut c_void, fontFamily: *mut *mut c_void) -> i32;
     pub fn GdipDeleteFontFamily(fontFamily: *mut c_void) -> i32;
     pub fn GdipCreateFont(fontFamily: *const c_void, emSize: f32, style: i32, unit: i32, font: *mut *mut c_void) -> i32;
@@ -1191,36 +1093,6 @@ pub fn total_physical_ram_mb() -> u64 {
     }
 }
 
-pub fn enable_dark_titlebar_and_rounding(hwnd: HWND, border_bgr: u32) {
-    unsafe {
-        let dark: BOOL = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const BOOL as *const c_void,
-            std::mem::size_of::<BOOL>() as u32,
-        );
-        let corner_pref = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner_pref as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_bgr as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-    }
-}
-
-/// Returns the current process peak working set size in bytes via Win32 K32GetProcessMemoryInfo.
-pub fn peak_working_set_bytes() -> u64 {
-    process_mem_stats().peak_working_set_bytes
-}
-
 /// CLI stdout writer that works in GUI-subsystem builds (both redirected pipes and parent console).
 pub struct CliStdout {
     handle: HANDLE,
@@ -1314,71 +1186,6 @@ pub fn virtual_screen_rect() -> RECT {
             right: left + width,
             bottom: top + height,
         }
-    }
-}
-
-unsafe fn set_window_acrylic(hwnd: HWND, gradient_color: u32) {
-    let margins = MARGINS {
-        cxLeftWidth: -1,
-        cxRightWidth: -1,
-        cyTopHeight: -1,
-        cyBottomHeight: -1,
-    };
-    let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-    let user32_name = wide("user32.dll");
-    let h_user32 = GetModuleHandleW(user32_name.as_ptr());
-    if h_user32 != 0 {
-        let proc = GetProcAddress(h_user32, b"SetWindowCompositionAttribute\0".as_ptr());
-        if !proc.is_null() {
-            type SetWcaFn = unsafe extern "system" fn(HWND, *mut WINDOWCOMPOSITIONATTRIBDATA) -> BOOL;
-            let set_wca: SetWcaFn = std::mem::transmute(proc);
-            let mut policy = ACCENT_POLICY {
-                AccentState: 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
-                AccentFlags: 2,
-                GradientColor: gradient_color,
-                AnimationId: 0,
-            };
-            let mut data = WINDOWCOMPOSITIONATTRIBDATA {
-                Attrib: 19, // WCA_ACCENT_POLICY
-                pvData: &mut policy as *mut ACCENT_POLICY as *mut c_void,
-                cbData: std::mem::size_of::<ACCENT_POLICY>(),
-            };
-            let _ = set_wca(hwnd, &mut data);
-        }
-    }
-}
-
-pub fn enable_acrylic_and_rounding(hwnd: HWND, border_bgr: u32) {
-    unsafe {
-        let corner_pref = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner_pref as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_bgr as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
-
-        // ~72% dark obsidian tint (#0B0B0D in AABBGGRR)
-        set_window_acrylic(hwnd, 0xB8_0D_0B_0B);
-    }
-}
-
-pub fn set_dwm_border_color(hwnd: HWND, border_bgr: u32) {
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_bgr as *const u32 as *const c_void,
-            std::mem::size_of::<u32>() as u32,
-        );
     }
 }
 

@@ -105,20 +105,6 @@ fn wait_for_modifiers_released(max_ms: u32) {
     }
 }
 
-/// Stage 6 verified hybrid OS injection:
-/// - Aborts on password fields (Win32 + UIA)
-/// - Respects Optional Original-Field Lock
-/// - Uses clipboard-free SendInput(KEYEVENTF_UNICODE) for short single-line phrases,
-///   and atomic Save -> Ctrl+V -> Restore for longer or multi-line text.
-#[allow(dead_code)]
-pub fn inject_text(
-    text: &str,
-    expected_hwnd: Option<HWND>,
-    lock_focus: bool,
-) -> Result<InjectOutcome, String> {
-    inject_text_with_opts(text, expected_hwnd, lock_focus, 80, 220)
-}
-
 pub fn inject_text_with_opts(
     text: &str,
     expected_hwnd: Option<HWND>,
@@ -156,11 +142,6 @@ pub fn inject_text_with_opts(
 
     paste_via_clipboard_with_delay(text, clipboard_restore_ms)?;
     Ok(InjectOutcome::Injected)
-}
-
-#[allow(dead_code)]
-pub fn paste_via_clipboard(text: &str) -> Result<(), String> {
-    paste_via_clipboard_with_delay(text, 220)
 }
 
 pub fn paste_via_clipboard_with_delay(text: &str, restore_ms: u32) -> Result<(), String> {

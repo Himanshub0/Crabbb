@@ -51,7 +51,7 @@ pub struct UtteranceAudioStats {
     pub raw_16k: Vec<f32>,
 }
 
-/// Events emitted by Thread 2 (Streaming Audio + VAD) to Thread 3 (Moonshine v2) and Thread 4 (UI).
+/// Events emitted by Thread 2 (Streaming Audio + VAD) to Thread 3 (TinyASR) and Thread 4 (UI).
 pub enum AudioEvent {
     /// Incremental 640-sample aligned 16 kHz voiced stream chunks fed live during speech + pause/key-up flushes.
     StreamChunk {
@@ -70,7 +70,7 @@ pub enum AudioEvent {
     },
 }
 
-/// Events emitted by Thread 3 (Moonshine + Cleanup) back to Thread 4 (UI + Injector).
+/// Events emitted by Thread 3 (TinyASR + Cleanup) back to Thread 4 (UI + Injector).
 pub enum TranscriptEvent {
     ModelReady {
         name: String,
@@ -109,28 +109,6 @@ pub trait VadGate: Send {
     }
 
     fn reset(&mut self);
-}
-
-/// Stage 4 Speech-to-Text backend contract (Moonshine v2 Small INT8).
-pub trait AsrEngine: Send {
-    fn name(&self) -> &str;
-
-    fn reset(&mut self);
-
-    fn feed_streaming_chunk(
-        &mut self,
-        pcm_640_aligned: &[f32],
-        is_final: bool,
-    ) -> Result<(), String>;
-
-    fn decode_current(
-        &mut self,
-        fast_partial: bool,
-        abort: Option<&AbortFlags>,
-        expected_uid: u64,
-    ) -> Result<String, String>;
-
-    fn transcribe(&mut self, pcm_16k: &[f32]) -> Result<String, String>;
 }
 
 /// Stage 5 Text Post-Processor contract.

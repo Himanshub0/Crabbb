@@ -60,15 +60,6 @@ impl RulePostProcessor {
     }
 
     #[allow(dead_code)]
-    pub fn with_rules(rules: Vec<ReplacementRule>) -> Self {
-        Self {
-            rules,
-            vocab: Vec::new(),
-            opts: CleanupOptions::default(),
-        }
-    }
-
-    #[allow(dead_code)]
     pub fn with_rules_and_vocab(
         rules: Vec<ReplacementRule>,
         vocab: Vec<String>,
@@ -126,23 +117,6 @@ pub fn parse_replacement_rules(text: &str) -> Vec<ReplacementRule> {
     // Longest triggers first so multi-word voice snippets win over single words
     rules.sort_by(|a, b| b.trigger.len().cmp(&a.trigger.len()));
     rules
-}
-
-#[allow(dead_code)]
-pub fn clean_transcript(raw: &str) -> String {
-    clean_transcript_with_rules(raw, &[])
-}
-
-pub fn clean_transcript_with_rules(raw: &str, rules: &[ReplacementRule]) -> String {
-    clean_transcript_with_opts(raw, rules, CleanupOptions::default())
-}
-
-pub fn clean_transcript_with_opts(
-    raw: &str,
-    rules: &[ReplacementRule],
-    opts: CleanupOptions,
-) -> String {
-    clean_transcript_full(raw, rules, &[], opts, DictationMode::Polished)
 }
 
 pub fn clean_transcript_full(
@@ -727,26 +701,31 @@ fn fix_punctuation_and_spaces(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_transcript, parse_replacement_rules, PostProcessor, RulePostProcessor,
+        clean_transcript_full, parse_replacement_rules, CleanupOptions, DictationMode,
+        PostProcessor, RulePostProcessor,
     };
+
+    fn clean(raw: &str) -> String {
+        clean_transcript_full(raw, &[], &[], CleanupOptions::default(), DictationMode::Polished)
+    }
 
     #[test]
     fn cleans_fillers_and_spacing() {
         assert_eq!(
-            clean_transcript("um hello   world , this is crabb"),
+            clean("um hello   world , this is crabb"),
             "Hello world, this is crabb"
         );
     }
 
     #[test]
     fn strips_whisper_blank_audio_and_noise() {
-        assert_eq!(clean_transcript(" [BLANK_AUDIO]  (music) "), "");
+        assert_eq!(clean(" [BLANK_AUDIO]  (music) "), "");
         assert_eq!(
-            clean_transcript(" [INAUDIBLE] uh send the build"),
+            clean(" [INAUDIBLE] uh send the build"),
             "Send the build"
         );
         assert_eq!(
-            clean_transcript("(keyboard clicking) *sighs* ♪ open the file ♪"),
+            clean("(keyboard clicking) *sighs* ♪ open the file ♪"),
             "Open the file"
         );
     }
@@ -754,7 +733,7 @@ mod tests {
     #[test]
     fn preserves_words_containing_um_or_er() {
         assert_eq!(
-            clean_transcript("umbrella error hmm, okay."),
+            clean("umbrella error hmm, okay."),
             "Umbrella error okay."
         );
     }
@@ -762,11 +741,11 @@ mod tests {
     #[test]
     fn collapses_stutters_and_applies_custom_dictionary() {
         assert_eq!(
-            clean_transcript("I I want the, the build ah ready"),
+            clean("I I want the, the build ah ready"),
             "I want the build ready"
         );
         let rules = parse_replacement_rules("my github => https://github.com/crabb\ncrab => Crabb");
-        let pp = RulePostProcessor::with_rules(rules);
+        let pp = RulePostProcessor::with_rules_and_vocab(rules, Vec::new(), CleanupOptions::default());
         assert_eq!(
             pp.process("open my github for crab"),
             "Open https://github.com/crabb for Crabb"
@@ -776,15 +755,15 @@ mod tests {
     #[test]
     fn spoken_punctuation_and_false_positive_guards() {
         assert_eq!(
-            clean_transcript("hello comma world period how are you question mark"),
+            clean("hello comma world period how are you question mark"),
             "Hello, world. How are you?"
         );
         assert_eq!(
-            clean_transcript("first line new line second line new paragraph third line exclamation mark"),
+            clean("first line new line second line new paragraph third line exclamation mark"),
             "First line\nSecond line\n\nThird line!"
         );
         assert_eq!(
-            clean_transcript("we waited for a long period of time and used comma separated values"),
+            clean("we waited for a long period of time and used comma separated values"),
             "We waited for a long period of time and used comma separated values"
         );
     }

@@ -657,11 +657,7 @@ struct CaptureProducer {
 }
 
 impl CaptureProducer {
-    fn open(
-        has_mic: Arc<AtomicBool>,
-        device_sel: String,
-        mix_format_out: Option<Arc<Mutex<String>>>,
-    ) -> Option<Self> {
+    fn open(has_mic: Arc<AtomicBool>, device_sel: String) -> Option<Self> {
         let ring = Arc::new(SpscRing::new(RING_CAPACITY));
         let capture_rate = Arc::new(AtomicU32::new(0));
         let stop_event = unsafe { CreateEventW(null_mut(), 1, 0, null()) };
@@ -686,7 +682,6 @@ impl CaptureProducer {
                     &has_mic_prod,
                     &running_prod,
                     &device_sel,
-                    mix_format_out.as_deref(),
                 )
             };
             if !wasapi_ok && running_prod.load(Ordering::Acquire) {
@@ -1014,7 +1009,7 @@ fn run_persistent_audio_worker(shared: &MicShared) {
             .unwrap_or_else(|_| "default".to_string())
     };
     let mut warm_capture: Option<CaptureProducer> = if warm_mode {
-        CaptureProducer::open(Arc::clone(&shared.has_mic), current_device(), None)
+        CaptureProducer::open(Arc::clone(&shared.has_mic), current_device())
     } else {
         None
     };
@@ -1032,7 +1027,7 @@ fn run_persistent_audio_worker(shared: &MicShared) {
                     cap.close();
                 }
                 warm_capture =
-                    CaptureProducer::open(Arc::clone(&shared.has_mic), current_device(), None);
+                    CaptureProducer::open(Arc::clone(&shared.has_mic), current_device());
             }
             warm_mode = next_warm;
             warm_paused_after_idle = false;
@@ -1173,7 +1168,7 @@ fn run_utterance_with_vad(
             existing
         } else {
             cold_start_ms = None;
-            match CaptureProducer::open(Arc::clone(&shared.has_mic), device_sel.clone(), None) {
+            match CaptureProducer::open(Arc::clone(&shared.has_mic), device_sel.clone()) {
                 Some(c) => c,
                 None => {
                     shared.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -1188,7 +1183,7 @@ fn run_utterance_with_vad(
         }
     } else {
         cold_start_ms = None;
-        match CaptureProducer::open(Arc::clone(&shared.has_mic), device_sel, None) {
+        match CaptureProducer::open(Arc::clone(&shared.has_mic), device_sel) {
             Some(c) => c,
             None => {
                 shared.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -1782,7 +1777,6 @@ unsafe fn run_wasapi_producer(
     has_mic: &AtomicBool,
     running: &AtomicBool,
     device_selector: &str,
-    mix_format_out: Option<&Mutex<String>>,
 ) -> bool {
     let hr_co = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
     let need_uninit = hr_co == 0 || hr_co == 1;
@@ -1816,7 +1810,6 @@ unsafe fn run_wasapi_producer(
         if dev_ptr.is_null() {
             break 'init;
         }
-        let _ = mix_format_out;
 
         type FnActivate = unsafe extern "system" fn(
             *mut c_void,
